@@ -1,0 +1,141 @@
+// Browser check for the viewer: drives headless Chrome through the DevTools
+// protocol. No npm packages needed (Node 22 has a built-in WebSocket).
+//
+// Before running it: build the site (cd web; npm run build) and serve it with
+// `vite preview` on port 4173 (BASE_URL env var overrides the address).
+//   node scripts/browser-check.mjs      (screenshots go to $OUT, default /tmp/autopsy-check)
+//
+// It opens the wording-lie sample, edits the postmortem JSON, and prints what
+// the page shows. It exits non-zero if an expectation fails.
+import { spawn } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+
+const OUT = process.env.OUT ?? '/tmp/autopsy-check';
+const BASE_URL = process.env.BASE_URL ?? 'http://localhost:4173/';
+const CHROME = process.env.CHROME ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+const PORT = 9333;
+mkdirSync(OUT, { recursive: true });
+
+const chrome = spawn(CHROME, [
+  '--headless=new', `--remote-debugging-port=${PORT}`, `--user-data-dir=${OUT}/profile`,
+  '--window-size=1280,1900', '--no-first-run', '--disable-gpu', 'about:blank',
+], { stdio: 'ignore' });
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function getTarget() {
+  for (let i = 0; i < 50; i++) {
+    try {
+      const list = await (await fetch(`http://127.0.0.1:${PORT}/json`)).json();
+      const page = list.find((t) => t.type === 'page');
+      if (page) return page;
+    } catch { /* Chrome is not up yet */ }
+    await sleep(200);
+  }
+  throw new Error('Chrome did not start');
+}
+
+const target = await getTarget();
+const ws = new WebSocket(target.webSocketDebuggerUrl);
+await new Promise((r) => (ws.onopen = r));
+let id = 0;
+const pending = new Map();
+const problems = [];
+ws.onmessage = (ev) => {
+  const msg = JSON.parse(ev.data);
+  if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+  if (msg.method === 'Runtime.exceptionThrown') {
+    problems.push(JSON.stringify(msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text));
+  }
+  if (msg.method === 'Runtime.consoleAPICalled' && ['error', 'warning'].includes(msg.params.type)) {
+    problems.push(`console.${msg.params.type}: ${msg.params.args.map((a) => a.value ?? a.description).join(' ')}`);
+  }
+};
+const send = (method, params = {}) => new Promise((resolve) => {
+  const myId = ++id;
+  pending.set(myId, resolve);
+  ws.send(JSON.stringify({ id: myId, method, params }));
+});
+const evaluate = async (expression) => {
+  const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
+  if (r.result.exceptionDetails) throw new Error(JSON.stringify(r.result.exceptionDetails));
+  return r.result.result.value;
+};
+const waitFor = async (expression, what, tries = 60) => {
+  for (let i = 0; i < tries; i++) {
+    if (await evaluate(expression)) return;
+    await sleep(150);
+  }
+  throw new Error(`timed out waiting for ${what}`);
+};
+const shot = async (name) => {
+  const r = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
+  writeFileSync(`${OUT}/${name}.png`, Buffer.from(r.result.data, 'base64'));
+};
+const clickButton = (label) => evaluate(`(() => {
+  const b = [...document.querySelectorAll('button')].find((x) => x.innerText.trim() === ${JSON.stringify(label)});
+  if (!b) return false;
+  b.click();
+  return true;
+})()`);
+// React tracks a textarea's value itself. Setting `.value` directly is invisible to it, so
+// we call the native setter from the prototype and then fire a real `input` event.
+const typeIntoTextarea = (text) => evaluate(`(() => {
+  const t = document.querySelector('textarea');
+  const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
+  set.call(t, ${JSON.stringify(text)});
+  t.dispatchEvent(new Event('input', { bubbles: true }));
+})()`);
+const state = async () => JSON.parse(await evaluate(`JSON.stringify({
+  tally: [...document.querySelectorAll('.tally .pill')].map((p) => p.innerText),
+  badges: [...document.querySelectorAll('.claim .badge:not(.wording)')].map((b) => b.innerText),
+  mismatches: document.querySelectorAll('.wording-mismatch').length,
+  misworded: document.querySelectorAll('.claim.misworded').length,
+})`));
+
+await send('Runtime.enable');
+await send('Page.enable');
+await send('Page.navigate', { url: BASE_URL });
+await waitFor(`document.body.innerText.includes('engine ready')`, 'engine');
+console.log('engine:', await evaluate(`document.querySelector('.engine').innerText`));
+
+// 1. The wording-lie sample: right checks, wrong sentences.
+await clickButton('Right checks, wrong sentences');
+await waitFor(`document.querySelectorAll('.claim').length > 0`, 'claims');
+const lie = await state();
+console.log('wording-lie:', JSON.stringify(lie));
+await shot('wording-lie');
+
+// 2. Swap in honest sentences: mismatches clear, verdicts do not change.
+const honest = await evaluate(`fetch('samples/shop-outage.honest.json').then((r) => r.text())`);
+await typeIntoTextarea(honest);
+await waitFor(`document.querySelectorAll('.wording-mismatch').length === 0`, 'mismatches to clear');
+const fixed = await state();
+console.log('honest sentences:', JSON.stringify(fixed));
+
+// 3. Break exactly one sentence by hand.
+await typeIntoTextarea(honest.replace(/rose from [0-9.]+% to [0-9.]+%/, 'rose from 1.0% to 90.0%'));
+await waitFor(`document.querySelectorAll('.wording-mismatch').length === 1`, 'one mismatch');
+const one = await state();
+console.log('one broken sentence:', JSON.stringify(one));
+await shot('one-broken');
+
+// 4. A tampered postmortem: false checks are contradicted, sentences still agree with them.
+await evaluate(`document.querySelector('.verdict button.link')?.click()`);
+await waitFor(`[...document.querySelectorAll('button')].some((b) => b.innerText.includes('false claims'))`, 'sample list');
+await clickButton('Postmortem with false claims');
+await waitFor(`document.querySelectorAll('.claim').length > 0`, 'claims');
+const tampered = await state();
+console.log('tampered:', JSON.stringify(tampered));
+
+console.log('console problems:', problems.length ? problems : 'none');
+const expect = (cond, what) => {
+  if (!cond) { console.error('FAILED:', what); process.exitCode = 1; }
+};
+expect(lie.mismatches === 5 && lie.tally[0] === '5 supported', 'wording-lie: 5 supported and 5 wording mismatches');
+expect(fixed.mismatches === 0 && fixed.tally[0] === '5 supported', 'honest sentences clear every mismatch; verdicts unchanged');
+expect(one.mismatches === 1 && one.tally[0] === '5 supported', 'one broken sentence gives exactly one mismatch');
+expect(tampered.tally[1] === '3 contradicted' && tampered.mismatches === 0, 'tampered: 3 contradicted, no wording mismatches');
+expect(problems.length === 0, 'no console errors');
+ws.close();
+chrome.kill();
+process.exit(process.exitCode ?? 0);

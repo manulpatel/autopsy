@@ -51,6 +51,7 @@ cd web && npm install && npm start
 | `crates/autopsy-recorder` | Command-line tool; OTLP receiver comes later |
 | `web/` | Vite + React + TypeScript static viewer |
 | `scripts/build-wasm.sh` | Rust -> `.wasm` -> JavaScript glue |
+| `scripts/browser-check.mjs` | Drives headless Chrome against the built site and asserts what the page shows |
 | `.kiro/` | Specs, steering, hooks, custom agent (kept in the repo on purpose) |
 
 ## Honest limits
