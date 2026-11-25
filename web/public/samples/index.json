@@ -1,0 +1,10 @@
+[
+  { "name": "Shop outage (8 services)", "bundle": "shop-outage.autopsy",
+    "postmortems": [
+      { "label": "Postmortem with true claims", "file": "shop-outage.honest.json" },
+      { "label": "Postmortem with false claims", "file": "shop-outage.tampered.json" } ] },
+  { "name": "Big outage (11 services)", "bundle": "big-outage.autopsy",
+    "postmortems": [
+      { "label": "Postmortem with true claims", "file": "big-outage.honest.json" },
+      { "label": "Postmortem with false claims", "file": "big-outage.tampered.json" } ] }
+]

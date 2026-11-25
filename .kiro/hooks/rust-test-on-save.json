@@ -1,0 +1,16 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "Rust tests on save",
+      "trigger": "PostFileSave",
+      "description": "Runs the workspace test suite whenever a Rust file under crates/ is saved.",
+      "matcher": "crates/.*\\.rs$",
+      "action": {
+        "type": "command",
+        "command": "cargo test --workspace --all-features --quiet",
+        "timeout": 300
+      }
+    }
+  ]
+}

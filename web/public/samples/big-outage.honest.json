@@ -1,0 +1,48 @@
+{
+  "title": "SAMPLE (templated, not AI): a postmortem with true claims",
+  "claims": [
+    {
+      "text": "The incident started in currency, not in its callers.",
+      "check": {
+        "type": "root_cause",
+        "service": "currency"
+      }
+    },
+    {
+      "text": "The most likely cause is chg-2.",
+      "check": {
+        "type": "top_change",
+        "change_id": "chg-2"
+      }
+    },
+    {
+      "text": "currency error rate rose from 12 to 419 per mille.",
+      "check": {
+        "type": "error_rate",
+        "service": "currency",
+        "phase": "after",
+        "per_mille": 419,
+        "tolerance_per_mille": 20
+      }
+    },
+    {
+      "text": "currency was healthy before: about 12 per mille errors.",
+      "check": {
+        "type": "error_rate",
+        "service": "currency",
+        "phase": "before",
+        "per_mille": 12,
+        "tolerance_per_mille": 20
+      }
+    },
+    {
+      "text": "currency started failing around unix time 1700000700.",
+      "check": {
+        "type": "onset",
+        "service": "currency",
+        "at_unix_secs": 1700000700,
+        "tolerance_secs": 10
+      }
+    }
+  ]
+}

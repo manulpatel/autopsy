@@ -1,0 +1,28 @@
+[package]
+name = "autopsy-core"
+description = "Pure Rust incident model and causal analysis. No tokio, fs or net: compiles to native and wasm32."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Deterministic fake-incident generator. Off by default so the browser (WASM)
+# build stays lean. Tests and CI run with --all-features.
+synth = []
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+# Pure-Rust gzip backend (miniz_oxide): no C compiler needed, builds for wasm32.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+
+[dev-dependencies]
+proptest = { version = "1.11", default-features = false, features = ["std"] }
+
+[[example]]
+name = "synth"
+required-features = ["synth"]

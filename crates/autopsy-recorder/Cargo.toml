@@ -1,0 +1,13 @@
+[package]
+name = "autopsy-recorder"
+description = "Local OTLP/HTTP receiver and command-line tool that records microservice incidents into .autopsy bundles."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+autopsy-core = { path = "../autopsy-core" }
+serde_json = "1.0"

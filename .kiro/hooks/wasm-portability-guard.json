@@ -1,0 +1,16 @@
+{
+  "version": "v1",
+  "hooks": [
+    {
+      "name": "WASM portability guard",
+      "trigger": "PostFileSave",
+      "description": "Checks autopsy-core still compiles for wasm32 whenever one of its files is saved, catching accidental tokio/fs/net usage immediately.",
+      "matcher": "crates/autopsy-core/.*\\.rs$",
+      "action": {
+        "type": "command",
+        "command": "cargo check -p autopsy-core --target wasm32-unknown-unknown --quiet",
+        "timeout": 300
+      }
+    }
+  ]
+}

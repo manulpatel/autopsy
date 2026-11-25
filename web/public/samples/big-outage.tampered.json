@@ -1,0 +1,38 @@
+{
+  "title": "SAMPLE (templated, not AI): a postmortem with false claims",
+  "claims": [
+    {
+      "text": "The gateway is the root cause.",
+      "check": {
+        "type": "root_cause",
+        "service": "gateway"
+      }
+    },
+    {
+      "text": "chg-0 made it fail: chg-0 was deployed just before.",
+      "check": {
+        "type": "top_change",
+        "change_id": "chg-0"
+      }
+    },
+    {
+      "text": "currency failed on 80% of requests after the incident began.",
+      "check": {
+        "type": "error_rate",
+        "service": "currency",
+        "phase": "after",
+        "per_mille": 800,
+        "tolerance_per_mille": 20
+      }
+    },
+    {
+      "text": "currency started failing around unix time 1700000700.",
+      "check": {
+        "type": "onset",
+        "service": "currency",
+        "at_unix_secs": 1700000700,
+        "tolerance_secs": 10
+      }
+    }
+  ]
+}

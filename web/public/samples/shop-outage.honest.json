@@ -1,0 +1,48 @@
+{
+  "title": "SAMPLE (templated, not AI): a postmortem with true claims",
+  "claims": [
+    {
+      "text": "The incident started in frontend, not in its callers.",
+      "check": {
+        "type": "root_cause",
+        "service": "frontend"
+      }
+    },
+    {
+      "text": "The most likely cause is chg-2.",
+      "check": {
+        "type": "top_change",
+        "change_id": "chg-2"
+      }
+    },
+    {
+      "text": "frontend error rate rose from 9 to 398 per mille.",
+      "check": {
+        "type": "error_rate",
+        "service": "frontend",
+        "phase": "after",
+        "per_mille": 398,
+        "tolerance_per_mille": 20
+      }
+    },
+    {
+      "text": "frontend was healthy before: about 9 per mille errors.",
+      "check": {
+        "type": "error_rate",
+        "service": "frontend",
+        "phase": "before",
+        "per_mille": 9,
+        "tolerance_per_mille": 20
+      }
+    },
+    {
+      "text": "frontend started failing around unix time 1700000600.",
+      "check": {
+        "type": "onset",
+        "service": "frontend",
+        "at_unix_secs": 1700000600,
+        "tolerance_secs": 10
+      }
+    }
+  ]
+}

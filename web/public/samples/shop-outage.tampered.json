@@ -1,0 +1,38 @@
+{
+  "title": "SAMPLE (templated, not AI): a postmortem with false claims",
+  "claims": [
+    {
+      "text": "The gateway is the root cause.",
+      "check": {
+        "type": "root_cause",
+        "service": "gateway"
+      }
+    },
+    {
+      "text": "chg-1 made it fail: chg-1 was deployed just before.",
+      "check": {
+        "type": "top_change",
+        "change_id": "chg-1"
+      }
+    },
+    {
+      "text": "frontend failed on 80% of requests after the incident began.",
+      "check": {
+        "type": "error_rate",
+        "service": "frontend",
+        "phase": "after",
+        "per_mille": 800,
+        "tolerance_per_mille": 20
+      }
+    },
+    {
+      "text": "frontend started failing around unix time 1700000600.",
+      "check": {
+        "type": "onset",
+        "service": "frontend",
+        "at_unix_secs": 1700000600,
+        "tolerance_secs": 10
+      }
+    }
+  ]
+}

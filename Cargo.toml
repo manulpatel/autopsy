@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = ["crates/autopsy-core", "crates/autopsy-recorder", "crates/autopsy-wasm"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# Data-plane discipline: no panics on bad input outside tests.
+unwrap_used = "deny"
+expect_used = "deny"

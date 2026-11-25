@@ -1,0 +1,19 @@
+# Rust
+/target/
+
+# Web
+node_modules/
+web/dist/
+web/src/wasm/pkg/
+crates/autopsy-wasm/pkg/
+
+# Local recordings (curated samples live in web/public/samples/)
+/recordings/
+*.autopsy
+!web/public/samples/*.autopsy
+
+# OS / editor
+.DS_Store
+.env
+.env.*
+

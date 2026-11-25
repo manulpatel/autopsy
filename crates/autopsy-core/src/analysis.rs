@@ -1,0 +1,854 @@
+//! Deterministic incident analysis: which service broke first, and which
+//! change most likely caused it.
+//!
+//! How it works, in plain words:
+//!   1. BASELINE. The first 10 buckets of the window are "normal". For every
+//!      service we learn its normal error rate and normal typical latency.
+//!   2. DETECT. After the baseline, a bucket is "anomalous" if the error rate
+//!      jumped well above normal, or the typical (median) latency rose by half.
+//!      One bad bucket is noise; we need 3 in a row (persistence). The first
+//!      bucket of that run is the service's ONSET.
+//!   3. ROOT CANDIDATES. A broken service whose own callees are all healthy is
+//!      where the trouble started. (A broken caller of a broken callee is just
+//!      a victim.)
+//!   4. RANK CHANGES. A change that touches a root candidate, and happened
+//!      before its onset, is a suspect. The closer to the onset, the higher
+//!      the score.
+//!
+//! Everything is integer math and sorted collections, so the same bundle
+//! always gives the same report, in the recorder and in the browser.
+//!
+//! Contract: the window must begin with a healthy stretch of at least
+//! `BASELINE_BUCKETS` buckets (the recorder should start before the incident).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+
+use crate::bundle::{Bundle, Window};
+use crate::change::{ChangeId, ChangeKind, TraceId};
+use crate::histogram::Permille;
+use crate::ids::ServiceId;
+use crate::red::RedStats;
+use crate::time::{BucketTs, BUCKET_SECS};
+
+// ----- tuning knobs (one place, each explained) -----
+
+/// How many buckets at the start of the window count as "normal".
+pub const BASELINE_BUCKETS: u32 = 10;
+/// A bucket with fewer requests than this is too small to judge.
+pub const MIN_BUCKET_REQUESTS: u64 = 5;
+/// A service needs at least this many baseline requests to be judged at all.
+pub const MIN_BASELINE_REQUESTS: u64 = 20;
+/// How many anomalous buckets in a row make an onset (filters one-off blips).
+pub const PERSISTENCE: usize = 3;
+/// The error rate must rise by at least this much (per-mille: 150 = 15 points).
+pub const MIN_ERROR_JUMP_PM: u64 = 150;
+/// ...or by this many times the normal bucket-to-bucket wobble (MAD), if larger.
+pub const MAD_FACTOR: u64 = 4;
+/// Typical (median) latency counts as anomalous at this percent of normal.
+pub const LATENCY_RATIO_PCT: u128 = 150;
+/// Score decay: a change this many seconds before onset scores half of the maximum.
+pub const SCORE_HALF_LIFE_SECS: u64 = 60;
+/// Example failed traces kept per service.
+pub const MAX_EXAMPLE_TRACES: usize = 3;
+
+// ----- the report -----
+
+/// Pooled numbers over a period.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Summary {
+    pub requests: u64,
+    pub errors: u64,
+    /// Errors per 1000 requests (so 310 means 31.0%). `None` if no requests.
+    pub error_per_mille: Option<u64>,
+    pub p50_us: Option<u64>,
+    pub p95_us: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceStatus {
+    /// Not enough baseline traffic to judge.
+    NoBaseline,
+    Healthy,
+    Anomalous,
+}
+
+/// Which signal flagged the service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Signal {
+    Errors,
+    Latency,
+    Both,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServiceReport {
+    pub service: ServiceId,
+    pub status: ServiceStatus,
+    pub signal: Option<Signal>,
+    /// First bucket of the first anomalous run.
+    pub onset: Option<BucketTs>,
+    /// Anomalous, and none of its callees are.
+    pub is_root_candidate: bool,
+    /// Before / from the incident onset. Without an incident, `before` covers
+    /// the whole window and `after` is empty.
+    pub before: Summary,
+    pub after: Summary,
+    /// Example failed traces from the incident period.
+    pub example_traces: Vec<TraceId>,
+}
+
+/// A suspect change, with the numbers that explain its score.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RankedChange {
+    pub change: ChangeId,
+    /// The root-candidate service this change touches.
+    pub service: ServiceId,
+    pub kind: ChangeKind,
+    pub description: String,
+    pub at_unix_secs: i64,
+    /// Seconds from the change to the END of the service's onset bucket
+    /// (buckets are 10 s wide, so this is never unfairly negative).
+    pub seconds_before_onset: i64,
+    /// 0..=1000. `1000 * 60 / (60 + seconds_before_onset)`.
+    pub score: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnrankedReason {
+    /// You asked to exclude it.
+    Excluded,
+    /// It touches no root-candidate service.
+    NoMatchingService,
+    /// It touches a root candidate, but happened after that service broke.
+    AfterOnset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UnrankedChange {
+    pub change: ChangeId,
+    pub reason: UnrankedReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Report {
+    pub window: Window,
+    /// Earliest onset among root candidates. `None` = no incident detected.
+    pub incident_onset: Option<BucketTs>,
+    /// Sorted by service name.
+    pub services: Vec<ServiceReport>,
+    /// Sorted by onset, then name.
+    pub root_candidates: Vec<ServiceId>,
+    /// Best suspect first.
+    pub ranking: Vec<RankedChange>,
+    pub unranked: Vec<UnrankedChange>,
+    /// Plain-language caveats about this particular analysis.
+    pub notes: Vec<String>,
+}
+
+impl Report {
+    /// The service Autopsy blames: the service of the top-ranked change, or
+    /// else the first root candidate.
+    pub fn top_service(&self) -> Option<&ServiceId> {
+        self.ranking
+            .first()
+            .map(|r| &r.service)
+            .or_else(|| self.root_candidates.first())
+    }
+
+    pub fn service(&self, name: &ServiceId) -> Option<&ServiceReport> {
+        self.services.iter().find(|s| &s.service == name)
+    }
+}
+
+// ----- the analysis -----
+
+struct Detection {
+    baseline_ok: bool,
+    onset: Option<BucketTs>,
+    signal: Option<Signal>,
+}
+
+type Buckets<'a> = BTreeMap<BucketTs, &'a RedStats>;
+
+/// Analyze a bundle. `excluded` changes are left out of the ranking.
+pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
+    let window = bundle.window();
+    let series = group_series(bundle);
+    let callees = group_callees(bundle);
+
+    let baseline_end = bucket_at(window.start, BASELINE_BUCKETS);
+
+    // 1 + 2: baseline and detection, per service.
+    let detections: BTreeMap<&ServiceId, Detection> = series
+        .iter()
+        .map(|(service, buckets)| (*service, detect(window, baseline_end, buckets)))
+        .collect();
+
+    let anomalous: BTreeSet<&ServiceId> = detections
+        .iter()
+        .filter(|(_, d)| d.onset.is_some())
+        .map(|(service, _)| *service)
+        .collect();
+
+    // 3: root candidates = anomalous services with no anomalous callee.
+    let mut notes = Vec::new();
+    let mut candidates: Vec<&ServiceId> = anomalous
+        .iter()
+        .copied()
+        .filter(|service| {
+            !callees
+                .get(service)
+                .is_some_and(|set| set.iter().any(|callee| anomalous.contains(callee)))
+        })
+        .collect();
+    if candidates.is_empty() && !anomalous.is_empty() {
+        // Every anomalous service calls another anomalous one: a call cycle.
+        // Fall back to whoever broke first.
+        let earliest = anomalous
+            .iter()
+            .filter_map(|s| detections.get(s).and_then(|d| d.onset))
+            .min();
+        candidates = anomalous
+            .iter()
+            .copied()
+            .filter(|s| detections.get(s).and_then(|d| d.onset) == earliest)
+            .collect();
+        notes.push(
+            "Every anomalous service calls another anomalous service (a call cycle), \
+             so the earliest-broken services were used as candidates."
+                .to_owned(),
+        );
+    }
+    let candidate_onset: BTreeMap<&ServiceId, BucketTs> = candidates
+        .iter()
+        .filter_map(|s| detections.get(s).and_then(|d| d.onset).map(|o| (*s, o)))
+        .collect();
+    let mut root_candidates: Vec<(BucketTs, &ServiceId)> = candidate_onset
+        .iter()
+        .map(|(service, onset)| (*onset, *service))
+        .collect();
+    root_candidates.sort();
+    let incident_onset = root_candidates.first().map(|(onset, _)| *onset);
+
+    if anomalous.is_empty() {
+        notes.push("No service left its normal range for 3 buckets in a row.".to_owned());
+    }
+    for (service, d) in &detections {
+        if !d.baseline_ok {
+            notes.push(format!(
+                "{} had too little baseline traffic to be judged.",
+                service.as_str()
+            ));
+        }
+    }
+
+    // Per-service report, with before/after relative to the incident onset.
+    let services = series
+        .iter()
+        .map(|(service, buckets)| {
+            let detection = detections.get(service);
+            let onset = detection.and_then(|d| d.onset);
+            let status = match detection {
+                Some(d) if d.onset.is_some() => ServiceStatus::Anomalous,
+                Some(d) if d.baseline_ok => ServiceStatus::Healthy,
+                _ => ServiceStatus::NoBaseline,
+            };
+            let (before, after) = match incident_onset {
+                Some(split) => (
+                    summarize(&pool(buckets, window.start, split)),
+                    summarize(&pool(buckets, split, window.end)),
+                ),
+                None => (
+                    summarize(&pool(buckets, window.start, window.end)),
+                    summarize(&RedStats::new()),
+                ),
+            };
+            let example_traces = match incident_onset {
+                Some(split) => bundle
+                    .exemplars()
+                    .iter()
+                    .filter(|e| &e.service == *service && e.bucket >= split)
+                    .flat_map(|e| e.error_traces.iter())
+                    .take(MAX_EXAMPLE_TRACES)
+                    .cloned()
+                    .collect(),
+                None => Vec::new(),
+            };
+            ServiceReport {
+                service: (*service).clone(),
+                status,
+                signal: detection.and_then(|d| d.signal),
+                onset,
+                is_root_candidate: candidate_onset.contains_key(service),
+                before,
+                after,
+                example_traces,
+            }
+        })
+        .collect();
+
+    // 4: rank the changes.
+    let excluded_set: BTreeSet<&ChangeId> = excluded.iter().collect();
+    let mut ranking = Vec::new();
+    let mut unranked = Vec::new();
+    for change in bundle.changes() {
+        if excluded_set.contains(&change.id) {
+            unranked.push(UnrankedChange {
+                change: change.id.clone(),
+                reason: UnrankedReason::Excluded,
+            });
+            continue;
+        }
+        let mut best: Option<RankedChange> = None;
+        let mut touches_candidate = false;
+        for service in &change.services {
+            let Some(onset) = candidate_onset.get(service) else {
+                continue;
+            };
+            touches_candidate = true;
+            let gap = onset
+                .secs()
+                .saturating_add(BUCKET_SECS)
+                .saturating_sub(change.at_unix_secs);
+            if gap < 0 {
+                continue; // after the service broke: cannot be the cause
+            }
+            let score = score_for_gap(gap);
+            // Strictly better only, and `services` is sorted, so ties go to
+            // the alphabetically first service.
+            if best.as_ref().is_none_or(|b| score > b.score) {
+                best = Some(RankedChange {
+                    change: change.id.clone(),
+                    service: service.clone(),
+                    kind: change.kind,
+                    description: change.description.clone(),
+                    at_unix_secs: change.at_unix_secs,
+                    seconds_before_onset: gap,
+                    score,
+                });
+            }
+        }
+        match best {
+            Some(ranked) => ranking.push(ranked),
+            None => unranked.push(UnrankedChange {
+                change: change.id.clone(),
+                reason: if touches_candidate {
+                    UnrankedReason::AfterOnset
+                } else {
+                    UnrankedReason::NoMatchingService
+                },
+            }),
+        }
+    }
+    ranking.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.change.cmp(&b.change)));
+
+    Report {
+        window,
+        incident_onset,
+        services,
+        root_candidates: root_candidates.iter().map(|(_, s)| (*s).clone()).collect(),
+        ranking,
+        unranked,
+        notes,
+    }
+}
+
+/// Detect the onset for one service.
+fn detect(window: Window, baseline_end: BucketTs, buckets: &Buckets<'_>) -> Detection {
+    // Baseline: pool the first buckets; collect per-bucket rates for the wobble.
+    let mut pooled = RedStats::new();
+    let mut rates = Vec::new();
+    if window.start < baseline_end {
+        for (_, stats) in buckets.range(window.start..baseline_end) {
+            pooled.merge(stats);
+            if let Some(rate) = bucket_rate_pm(stats) {
+                rates.push(rate);
+            }
+        }
+    }
+    let base_p50 = pooled.hist().quantile(Permille::P50);
+    let (Some(base_rate), Some(base_p50)) = (error_pm(&pooled), base_p50) else {
+        return Detection {
+            baseline_ok: false,
+            onset: None,
+            signal: None,
+        };
+    };
+    if pooled.count() < MIN_BASELINE_REQUESTS || rates.is_empty() {
+        return Detection {
+            baseline_ok: false,
+            onset: None,
+            signal: None,
+        };
+    }
+    let wobble = mad(&mut rates);
+    let error_limit = base_rate.saturating_add(MIN_ERROR_JUMP_PM.max(MAD_FACTOR * wobble));
+
+    // Walk every bucket after the baseline and flag it.
+    let total = window.bucket_count();
+    let mut error_flags = Vec::new();
+    let mut latency_flags = Vec::new();
+    for i in BASELINE_BUCKETS..total {
+        let stats = buckets.get(&bucket_at(window.start, i));
+        let judged = stats.filter(|s| s.count() >= MIN_BUCKET_REQUESTS);
+        let error_hit = judged
+            .and_then(|s| bucket_rate_pm(s))
+            .is_some_and(|rate| rate >= error_limit);
+        let latency_hit = judged
+            .and_then(|s| s.hist().quantile(Permille::P50))
+            .is_some_and(|p50| u128::from(p50) * 100 >= u128::from(base_p50) * LATENCY_RATIO_PCT);
+        error_flags.push(error_hit);
+        latency_flags.push(latency_hit);
+    }
+
+    let error_onset = first_persistent_run(&error_flags);
+    let latency_onset = first_persistent_run(&latency_flags);
+    let (index, signal) = match (error_onset, latency_onset) {
+        (Some(e), Some(l)) if e == l => (e, Signal::Both),
+        (Some(e), Some(l)) if e < l => (e, Signal::Errors),
+        (Some(_), Some(l)) => (l, Signal::Latency),
+        (Some(e), None) => (e, Signal::Errors),
+        (None, Some(l)) => (l, Signal::Latency),
+        (None, None) => {
+            return Detection {
+                baseline_ok: true,
+                onset: None,
+                signal: None,
+            }
+        }
+    };
+    let bucket_number = BASELINE_BUCKETS.saturating_add(u32::try_from(index).unwrap_or(0));
+    Detection {
+        baseline_ok: true,
+        onset: Some(bucket_at(window.start, bucket_number)),
+        signal: Some(signal),
+    }
+}
+
+/// Index where the first run of `PERSISTENCE` consecutive `true`s starts.
+fn first_persistent_run(flags: &[bool]) -> Option<usize> {
+    let mut run = 0_usize;
+    for (i, &hit) in flags.iter().enumerate() {
+        run = if hit { run + 1 } else { 0 };
+        if run >= PERSISTENCE {
+            return Some(i + 1 - PERSISTENCE);
+        }
+    }
+    None
+}
+
+/// Start of the `n`th bucket after `start`.
+fn bucket_at(start: BucketTs, n: u32) -> BucketTs {
+    BucketTs::from_unix_secs(
+        start
+            .secs()
+            .saturating_add(i64::from(n).saturating_mul(BUCKET_SECS)),
+    )
+}
+
+fn group_series(bundle: &Bundle) -> BTreeMap<&ServiceId, Buckets<'_>> {
+    let mut grouped: BTreeMap<&ServiceId, Buckets<'_>> = BTreeMap::new();
+    for entry in bundle.series() {
+        grouped
+            .entry(&entry.service)
+            .or_default()
+            .insert(entry.bucket, &entry.stats);
+    }
+    grouped
+}
+
+fn group_callees(bundle: &Bundle) -> BTreeMap<&ServiceId, BTreeSet<&ServiceId>> {
+    let mut grouped: BTreeMap<&ServiceId, BTreeSet<&ServiceId>> = BTreeMap::new();
+    for entry in bundle.edges() {
+        grouped
+            .entry(&entry.edge.caller)
+            .or_default()
+            .insert(&entry.edge.callee);
+    }
+    grouped
+}
+
+/// Merge all buckets in `[from, to)`. (Guarded: `BTreeMap::range` panics if
+/// `from > to`.)
+fn pool(buckets: &Buckets<'_>, from: BucketTs, to: BucketTs) -> RedStats {
+    let mut pooled = RedStats::new();
+    if from < to {
+        for (_, stats) in buckets.range(from..to) {
+            pooled.merge(stats);
+        }
+    }
+    pooled
+}
+
+fn summarize(stats: &RedStats) -> Summary {
+    Summary {
+        requests: stats.count(),
+        errors: stats.errors(),
+        error_per_mille: error_pm(stats),
+        p50_us: stats.hist().quantile(Permille::P50),
+        p95_us: stats.hist().quantile(Permille::P95),
+    }
+}
+
+/// Errors per 1000 requests, or `None` if there were no requests.
+fn error_pm(stats: &RedStats) -> Option<u64> {
+    if stats.count() == 0 {
+        return None;
+    }
+    let pm = u128::from(stats.errors()) * 1000 / u128::from(stats.count());
+    Some(u64::try_from(pm).unwrap_or(u64::MAX))
+}
+
+/// Like `error_pm`, but `None` for buckets too small to judge.
+fn bucket_rate_pm(stats: &RedStats) -> Option<u64> {
+    if stats.count() < MIN_BUCKET_REQUESTS {
+        None
+    } else {
+        error_pm(stats)
+    }
+}
+
+/// Median (the lower middle value for an even count); 0 for no values.
+fn median(values: &mut [u64]) -> u64 {
+    values.sort_unstable();
+    values
+        .get(values.len().saturating_sub(1) / 2)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Median absolute deviation: the typical distance from the median. A
+/// robust measure of "normal wobble" that one freak bucket cannot distort.
+fn mad(values: &mut [u64]) -> u64 {
+    let mid = median(values);
+    let mut deviations: Vec<u64> = values.iter().map(|v| v.abs_diff(mid)).collect();
+    median(&mut deviations)
+}
+
+fn score_for_gap(gap_secs: i64) -> u32 {
+    let gap = u64::try_from(gap_secs).unwrap_or(0);
+    let score = 1000 * SCORE_HALF_LIFE_SECS / SCORE_HALF_LIFE_SECS.saturating_add(gap);
+    u32::try_from(score).unwrap_or(1000) // at most 1000, so it always fits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn median_and_mad_behave() {
+        assert_eq!(median(&mut []), 0);
+        assert_eq!(median(&mut [5]), 5);
+        assert_eq!(median(&mut [9, 1, 5]), 5);
+        assert_eq!(median(&mut [4, 1, 3, 2]), 2); // lower middle
+                                                  // One freak value does not move the wobble: sorted deviations are
+                                                  // 0,0,0,1,2,890 and the lower middle one is 0.
+        assert_eq!(mad(&mut [10, 11, 10, 12, 10, 900]), 0);
+        assert_eq!(mad(&mut [7, 7, 7]), 0);
+        // Deviations 4,2,0,2,4 sort to 0,2,2,4,4; the middle is 2.
+        assert_eq!(mad(&mut [10, 12, 14, 16, 18]), 2);
+    }
+
+    #[test]
+    fn persistence_needs_three_in_a_row() {
+        assert_eq!(first_persistent_run(&[]), None);
+        assert_eq!(first_persistent_run(&[true, true]), None);
+        assert_eq!(first_persistent_run(&[true, true, false, true, true]), None);
+        assert_eq!(first_persistent_run(&[false, true, true, true]), Some(1));
+        assert_eq!(first_persistent_run(&[true, true, true, true]), Some(0));
+    }
+
+    #[test]
+    fn scores_decay_with_distance() {
+        assert_eq!(score_for_gap(0), 1000);
+        assert_eq!(score_for_gap(60), 500);
+        assert_eq!(score_for_gap(13), 821);
+        assert_eq!(score_for_gap(-5), 1000); // negative never reaches here, but must not panic
+        assert!(score_for_gap(600) < score_for_gap(60));
+    }
+
+    #[test]
+    fn error_rates_use_integers() {
+        let mut s = RedStats::new();
+        for i in 0..8 {
+            s.record(100, i < 3);
+        }
+        assert_eq!(error_pm(&s), Some(375));
+        assert_eq!(error_pm(&RedStats::new()), None);
+    }
+
+    // ----- call cycles: a calls b, and b calls a -----
+
+    use crate::bundle::{EdgeEntry, SeriesEntry};
+    use crate::ids::EdgeKey;
+
+    /// 20 buckets. Each named service is healthy for 10 buckets, then fails
+    /// 50% of requests from its own `broken_from` bucket on.
+    fn cyclic_bundle(a_broken_from: u32, b_broken_from: u32) -> Bundle {
+        let start = BucketTs::from_unix_secs(1_700_000_000);
+        let window = Window {
+            start,
+            end: bucket_at(start, 20),
+        };
+        let mut series = Vec::new();
+        let mut edges = Vec::new();
+        for (name, broken_from) in [("a", a_broken_from), ("b", b_broken_from)] {
+            for i in 0..20_u32 {
+                let mut stats = RedStats::new();
+                for r in 0..20 {
+                    let failing = i >= broken_from && r % 2 == 0;
+                    stats.record(1_000, failing);
+                }
+                series.push(SeriesEntry {
+                    service: ServiceId::new(name),
+                    bucket: bucket_at(start, i),
+                    stats: stats.clone(),
+                });
+                edges.push(EdgeEntry {
+                    edge: EdgeKey {
+                        caller: ServiceId::new(name),
+                        callee: ServiceId::new(if name == "a" { "b" } else { "a" }),
+                    },
+                    bucket: bucket_at(start, i),
+                    stats,
+                });
+            }
+        }
+        Bundle::new(window, series, edges, vec![], vec![]).expect("valid")
+    }
+
+    #[test]
+    fn a_call_cycle_falls_back_to_the_earliest_onset() {
+        // Both services call each other and both break; `a` broke 3 buckets earlier.
+        let report = analyze(&cyclic_bundle(12, 15), &[]);
+        assert_eq!(report.root_candidates, vec![ServiceId::new("a")]);
+        assert!(report.notes.iter().any(|n| n.contains("cycle")));
+    }
+
+    #[test]
+    fn a_cycle_with_equal_onsets_names_both_services() {
+        let report = analyze(&cyclic_bundle(12, 12), &[]);
+        assert_eq!(
+            report.root_candidates,
+            vec![ServiceId::new("a"), ServiceId::new("b")]
+        );
+    }
+
+    #[cfg(feature = "synth")]
+    mod with_synth {
+        use super::*;
+        use crate::synth::{generate, SynthConfig, SynthIncident};
+        use proptest::prelude::*;
+
+        fn config(seed: u64, services: u8, buckets: u16, fault: u16, requests: u32) -> SynthConfig {
+            SynthConfig {
+                seed,
+                services,
+                buckets,
+                fault_bucket: fault,
+                requests_per_bucket: requests,
+            }
+        }
+
+        fn incident(cfg: &SynthConfig) -> SynthIncident {
+            generate(cfg).expect("valid config")
+        }
+
+        #[test]
+        fn the_default_incident_is_solved() {
+            let inc = incident(&SynthConfig::default());
+            let report = analyze(&inc.bundle, &[]);
+            assert_eq!(report.root_candidates, vec![inc.truth.root_service.clone()]);
+            assert_eq!(report.incident_onset, Some(inc.truth.onset));
+            assert_eq!(report.ranking[0].change, inc.truth.change_id);
+            assert!(report.ranking[0].score > 400);
+        }
+
+        #[test]
+        fn the_decoy_really_is_closer_in_time_than_the_truth() {
+            // Guards the test data itself: if this fails, the decoy no longer
+            // threatens a time-only ranking and the next test proves nothing.
+            for seed in 0..60 {
+                let inc = incident(&config(seed, 8, 90, 60, 100));
+                let onset = inc.truth.onset.secs();
+                let truth_gap = onset
+                    - inc
+                        .bundle
+                        .changes()
+                        .iter()
+                        .find(|c| c.id == inc.truth.change_id)
+                        .map(|c| c.at_unix_secs)
+                        .expect("truth is present");
+                let closest_decoy_gap = inc
+                    .bundle
+                    .changes()
+                    .iter()
+                    .filter(|c| c.id != inc.truth.change_id)
+                    .map(|c| onset - c.at_unix_secs)
+                    .filter(|gap| *gap > 0)
+                    .min()
+                    .expect("a decoy exists");
+                assert!(closest_decoy_gap < truth_gap, "seed {seed}");
+            }
+        }
+
+        #[test]
+        fn the_near_miss_decoy_never_wins() {
+            // The decoy is on a different service 20-60 s before onset. A rule
+            // of "nearest change in time" would sometimes pick it; ours must not.
+            for seed in 0..60 {
+                let inc = incident(&config(seed, 8, 90, 60, 100));
+                let report = analyze(&inc.bundle, &[]);
+                assert_eq!(
+                    report.ranking.first().map(|r| &r.change),
+                    Some(&inc.truth.change_id),
+                    "seed {seed}"
+                );
+            }
+        }
+
+        #[test]
+        fn excluding_the_top_change_removes_it_and_changes_the_leader() {
+            let inc = incident(&SynthConfig::default());
+            let report = analyze(&inc.bundle, std::slice::from_ref(&inc.truth.change_id));
+            assert!(report
+                .ranking
+                .iter()
+                .all(|r| r.change != inc.truth.change_id));
+            assert!(report
+                .unranked
+                .iter()
+                .any(|u| u.change == inc.truth.change_id && u.reason == UnrankedReason::Excluded));
+            // Whatever is left scores lower than the real cause did.
+            let original = analyze(&inc.bundle, &[]);
+            if let Some(next) = report.ranking.first() {
+                assert!(next.score < original.ranking[0].score);
+            }
+        }
+
+        #[test]
+        fn evidence_numbers_show_the_jump() {
+            let inc = incident(&SynthConfig::default());
+            let report = analyze(&inc.bundle, &[]);
+            let root = report
+                .service(&inc.truth.root_service)
+                .expect("root is in the report");
+            assert_eq!(root.status, ServiceStatus::Anomalous);
+            assert!(root.is_root_candidate);
+            let before = root.before.error_per_mille.expect("had traffic before");
+            let after = root.after.error_per_mille.expect("had traffic after");
+            assert!(before < 60 && after > 250, "before {before} after {after}");
+            assert!(!root.example_traces.is_empty());
+        }
+
+        #[test]
+        fn healthy_services_are_not_root_candidates() {
+            let inc = incident(&SynthConfig::default());
+            let report = analyze(&inc.bundle, &[]);
+            let candidates = report
+                .services
+                .iter()
+                .filter(|s| s.is_root_candidate)
+                .count();
+            assert_eq!(candidates, 1);
+        }
+
+        #[test]
+        fn a_healthy_window_finds_no_incident() {
+            // Build a bundle from a generated incident but only keep buckets
+            // before the fault.
+            let inc = incident(&SynthConfig::default());
+            let keep = |b: BucketTs| b < inc.truth.onset;
+            let window = Window {
+                start: inc.bundle.window().start,
+                end: inc.truth.onset,
+            };
+            let healthy = Bundle::new(
+                window,
+                inc.bundle
+                    .series()
+                    .iter()
+                    .filter(|e| keep(e.bucket))
+                    .cloned()
+                    .collect(),
+                inc.bundle
+                    .edges()
+                    .iter()
+                    .filter(|e| keep(e.bucket))
+                    .cloned()
+                    .collect(),
+                inc.bundle.changes().to_vec(),
+                vec![],
+            )
+            .expect("valid");
+            let report = analyze(&healthy, &[]);
+            assert_eq!(report.incident_onset, None);
+            assert!(report.root_candidates.is_empty());
+            assert!(report.ranking.is_empty());
+            assert!(!report.notes.is_empty());
+        }
+
+        #[test]
+        fn a_window_shorter_than_the_baseline_does_not_panic() {
+            let inc = incident(&SynthConfig::default());
+            let window = Window {
+                start: inc.bundle.window().start,
+                end: bucket_at(inc.bundle.window().start, 5),
+            };
+            let tiny = Bundle::new(window, vec![], vec![], vec![], vec![]).expect("valid");
+            let report = analyze(&tiny, &[]);
+            assert!(report.services.is_empty());
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(40))]
+
+            // The headline property: for any generated incident, the engine
+            // names the injected root and ranks the true change first.
+            #[test]
+            fn the_engine_finds_the_injected_cause(
+                seed in any::<u64>(),
+                services in 3_u8..=12,
+                buckets in 30_u16..=60,
+                requests in 20_u32..=200,
+                fault_pick in any::<u16>(),
+            ) {
+                let span = buckets - 19; // fault in 10..=buckets-10
+                let fault = 10 + fault_pick % span;
+                let inc = incident(&config(seed, services, buckets, fault, requests));
+                let report = analyze(&inc.bundle, &[]);
+                prop_assert_eq!(&report.root_candidates, &vec![inc.truth.root_service.clone()]);
+                prop_assert_eq!(report.incident_onset, Some(inc.truth.onset));
+                prop_assert_eq!(report.ranking.first().map(|r| r.change.clone()), Some(inc.truth.change_id.clone()));
+            }
+
+            // The report is the same however the bundle's input was ordered.
+            #[test]
+            fn analysis_is_deterministic(seed in any::<u64>()) {
+                let inc = incident(&config(seed, 8, 40, 20, 50));
+                prop_assert_eq!(analyze(&inc.bundle, &[]), analyze(&inc.bundle, &[]));
+            }
+
+            // Excluding changes never adds suspects and never raises a score.
+            #[test]
+            fn excluding_never_helps_a_suspect(seed in any::<u64>(), pick in 0_usize..6) {
+                let inc = incident(&config(seed, 8, 40, 20, 50));
+                let all = analyze(&inc.bundle, &[]);
+                let ids: Vec<ChangeId> = inc.bundle.changes().iter().map(|c| c.id.clone()).collect();
+                let drop = ids.get(pick % ids.len()).cloned();
+                let excluded: Vec<ChangeId> = drop.into_iter().collect();
+                let fewer = analyze(&inc.bundle, &excluded);
+                prop_assert!(fewer.ranking.len() <= all.ranking.len());
+                for r in &fewer.ranking {
+                    let before = all.ranking.iter().find(|a| a.change == r.change);
+                    prop_assert_eq!(before.map(|b| b.score), Some(r.score));
+                }
+            }
+        }
+    }
+}
