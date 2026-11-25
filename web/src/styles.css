@@ -128,6 +128,12 @@ input[type='range'] { width: 100%; margin-top: 8px; accent-color: var(--green); 
 .badge.supported { background: #17261d; color: var(--green); }
 .badge.contradicted { background: #321a1a; color: var(--red); }
 .badge.unverifiable { background: #2b2614; color: var(--amber); }
+.pill.stitch { background: #2a2140; color: #c9a7ff; }
+.pill.quiet { background: var(--panel-2); color: var(--muted); }
+/* A claim whose sentence disagrees with its own check gets a stitched (dashed) seam. */
+.claim.misworded { border-right: 3px dashed #c9a7ff; }
+.badge.wording { background: #2a2140; color: #c9a7ff; }
+.wording-mismatch { margin-top: 6px; font-size: 0.88rem; color: #d9c2ff; }
 .claim-text { font-weight: 600; }
 .claim-detail { color: var(--muted); font-size: 0.88rem; }
 textarea { width: 100%; background: #0b1016; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 10px; font: 12px/1.5 ui-monospace, Menlo, monospace; margin-top: 8px; }

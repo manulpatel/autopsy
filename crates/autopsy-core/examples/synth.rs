@@ -10,19 +10,41 @@ use std::error::Error;
 
 use autopsy_core::claims::{Check, Claim, Phase, Postmortem};
 use autopsy_core::synth::{generate, SynthConfig, SynthIncident};
-use autopsy_core::{analyze, ServiceId};
+use autopsy_core::{analyze, ChangeId, ServiceId};
 
 const USAGE: &str = "usage: synth [--seed N] [--services 3..12] [--buckets 30..360]\n\
                      \x20            [--fault-bucket N] [--requests 20..2000]\n\
                      \x20            [--out FILE] [--json]\n\
-                     \x20            [--postmortem FILE [--tampered]]\n\
+                     \x20            [--postmortem FILE [--tampered | --wording-lie]]\n\
                      --postmortem writes a TEMPLATED sample postmortem (not AI-written):\n\
-                     all claims true, or with --tampered, some deliberately false.";
+                     all claims true; or with --tampered, some checks deliberately false;\n\
+                     or with --wording-lie, every check right but every sentence wrong.";
+
+/// Which sample postmortem to write.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Every check and every sentence is true.
+    Honest,
+    /// Some checks are false: the engine marks them contradicted.
+    Tampered,
+    /// Every check is true but the sentences say something else: the engine
+    /// marks them supported, with a wording mismatch.
+    WordingLie,
+}
+
+/// 310 -> "31.0%".
+fn pct(per_mille: u64) -> String {
+    format!("{}.{}%", per_mille / 10, per_mille % 10)
+}
+
+/// Unix seconds -> "HH:MM:SS" (UTC), the way the viewer shows times.
+fn clock(unix_secs: i64) -> String {
+    let s = unix_secs.rem_euclid(86_400);
+    format!("{:02}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+}
 
 /// A sample postmortem built from the answer key and the engine's own numbers.
-/// With `tampered`, three claims are made false on purpose, to show that the
-/// checker catches them.
-fn sample_postmortem(incident: &SynthIncident, tampered: bool) -> Result<Postmortem, String> {
+fn sample_postmortem(incident: &SynthIncident, mode: Mode) -> Result<Postmortem, String> {
     let report = analyze(&incident.bundle, &[]);
     let root = incident.truth.root_service.clone();
     let entry = report.service(&root).ok_or("root service missing")?;
@@ -32,7 +54,7 @@ fn sample_postmortem(incident: &SynthIncident, tampered: bool) -> Result<Postmor
     let name = root.as_str().to_owned();
 
     // The decoy: a change on another service that landed just before the onset.
-    let decoy = incident
+    let decoy: ChangeId = incident
         .bundle
         .changes()
         .iter()
@@ -42,8 +64,61 @@ fn sample_postmortem(incident: &SynthIncident, tampered: bool) -> Result<Postmor
         .ok_or("no decoy change")?;
 
     let claim = |text: String, check: Check| Claim { text, check };
-    let claims = if tampered {
-        vec![
+    let root_check = Check::RootCause {
+        service: root.clone(),
+    };
+    let top_check = Check::TopChange {
+        change_id: incident.truth.change_id.clone(),
+    };
+    let after_check = Check::ErrorRate {
+        service: root.clone(),
+        phase: Phase::After,
+        per_mille: after,
+        tolerance_per_mille: 20,
+    };
+    let before_check = Check::ErrorRate {
+        service: root.clone(),
+        phase: Phase::Before,
+        per_mille: before,
+        tolerance_per_mille: 20,
+    };
+    let onset_check = Check::Onset {
+        service: root.clone(),
+        at_unix_secs: onset,
+        tolerance_secs: 10,
+    };
+
+    let claims = match mode {
+        Mode::Honest => vec![
+            claim(
+                format!("The incident started in {name}, not in its callers."),
+                root_check,
+            ),
+            claim(
+                format!(
+                    "The most likely cause is {}.",
+                    incident.truth.change_id.as_str()
+                ),
+                top_check,
+            ),
+            claim(
+                format!(
+                    "{name} error rate rose from {} to {}.",
+                    pct(before),
+                    pct(after)
+                ),
+                after_check,
+            ),
+            claim(
+                format!("{name} was healthy before: about {} errors.", pct(before)),
+                before_check,
+            ),
+            claim(
+                format!("{name} started failing around {} UTC.", clock(onset)),
+                onset_check,
+            ),
+        ],
+        Mode::Tampered => vec![
             claim(
                 "The gateway is the root cause.".to_owned(),
                 Check::RootCause {
@@ -59,7 +134,7 @@ fn sample_postmortem(incident: &SynthIncident, tampered: bool) -> Result<Postmor
                 Check::TopChange { change_id: decoy },
             ),
             claim(
-                format!("{name} failed on 80% of requests after the incident began."),
+                format!("{name} failed on 80.0% of requests after the incident began."),
                 Check::ErrorRate {
                     service: root.clone(),
                     phase: Phase::After,
@@ -69,66 +144,44 @@ fn sample_postmortem(incident: &SynthIncident, tampered: bool) -> Result<Postmor
             ),
             // One true claim stays, so the page shows a mix.
             claim(
-                format!("{name} started failing around unix time {onset}."),
-                Check::Onset {
-                    service: root,
-                    at_unix_secs: onset,
-                    tolerance_secs: 10,
-                },
+                format!("{name} started failing around {} UTC.", clock(onset)),
+                onset_check,
             ),
-        ]
-    } else {
-        vec![
-            claim(
-                format!("The incident started in {name}, not in its callers."),
-                Check::RootCause {
-                    service: root.clone(),
-                },
-            ),
-            claim(
-                format!(
-                    "The most likely cause is {}.",
-                    incident.truth.change_id.as_str()
+        ],
+        Mode::WordingLie => {
+            // Same right checks as Honest. Each sentence is moved far from
+            // its check: another service, another change, another number,
+            // another time.
+            let far_after = if after >= 500 { after - 400 } else { after + 400 };
+            let far_before = before + 250;
+            vec![
+                claim(
+                    "The gateway is where it all began.".to_owned(),
+                    root_check,
                 ),
-                Check::TopChange {
-                    change_id: incident.truth.change_id.clone(),
-                },
-            ),
-            claim(
-                format!(
-                    "{name} error rate rose from {} to {} per mille.",
-                    before, after
+                claim(
+                    format!("{} is the most likely cause.", decoy.as_str()),
+                    top_check,
                 ),
-                Check::ErrorRate {
-                    service: root.clone(),
-                    phase: Phase::After,
-                    per_mille: after,
-                    tolerance_per_mille: 20,
-                },
-            ),
-            claim(
-                format!("{name} was healthy before: about {before} per mille errors."),
-                Check::ErrorRate {
-                    service: root.clone(),
-                    phase: Phase::Before,
-                    per_mille: before,
-                    tolerance_per_mille: 20,
-                },
-            ),
-            claim(
-                format!("{name} started failing around unix time {onset}."),
-                Check::Onset {
-                    service: root,
-                    at_unix_secs: onset,
-                    tolerance_secs: 10,
-                },
-            ),
-        ]
+                claim(
+                    format!("{name} failed on {} of requests.", pct(far_after)),
+                    after_check,
+                ),
+                claim(
+                    format!("{name} already had {} errors before.", pct(far_before)),
+                    before_check,
+                ),
+                claim(
+                    format!("{name} started failing around {} UTC.", clock(onset + 1000)),
+                    onset_check,
+                ),
+            ]
+        }
     };
-    let title = if tampered {
-        "SAMPLE (templated, not AI): a postmortem with false claims"
-    } else {
-        "SAMPLE (templated, not AI): a postmortem with true claims"
+    let title = match mode {
+        Mode::Honest => "SAMPLE (templated, not AI): a postmortem with true claims",
+        Mode::Tampered => "SAMPLE (templated, not AI): a postmortem with false claims",
+        Mode::WordingLie => "SAMPLE (templated, not AI): right checks, wrong sentences",
     };
     Ok(Postmortem {
         title: title.to_owned(),
@@ -146,7 +199,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut out = String::from("synthetic.autopsy");
     let mut print_json = false;
     let mut postmortem_path: Option<String> = None;
-    let mut tampered = false;
+    let mut mode = Mode::Honest;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -159,7 +212,16 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--out" => out = value(&mut args, "--out")?,
             "--json" => print_json = true,
             "--postmortem" => postmortem_path = Some(value(&mut args, "--postmortem")?),
-            "--tampered" => tampered = true,
+            "--tampered" | "--wording-lie" => {
+                if mode != Mode::Honest {
+                    return Err(format!("use only one of --tampered and --wording-lie\n{USAGE}").into());
+                }
+                mode = if arg == "--tampered" {
+                    Mode::Tampered
+                } else {
+                    Mode::WordingLie
+                };
+            }
             "--help" | "-h" => {
                 println!("{USAGE}");
                 return Ok(());
@@ -179,9 +241,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     let bytes = incident.bundle.encode()?;
     std::fs::write(&out, &bytes)?;
     if let Some(path) = &postmortem_path {
-        let postmortem = sample_postmortem(&incident, tampered)?;
+        let postmortem = sample_postmortem(&incident, mode)?;
         std::fs::write(path, serde_json::to_string_pretty(&postmortem)?)?;
-        println!("wrote sample postmortem {path} (tampered: {tampered})");
+        println!("wrote sample postmortem {path}");
     }
 
     let truth = &incident.truth;

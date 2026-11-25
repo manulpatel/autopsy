@@ -16,7 +16,7 @@
       }
     },
     {
-      "text": "currency failed on 80% of requests after the incident began.",
+      "text": "currency failed on 80.0% of requests after the incident began.",
       "check": {
         "type": "error_rate",
         "service": "currency",
@@ -26,7 +26,7 @@
       }
     },
     {
-      "text": "currency started failing around unix time 1700000700.",
+      "text": "currency started failing around 22:25:00 UTC.",
       "check": {
         "type": "onset",
         "service": "currency",

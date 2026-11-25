@@ -16,7 +16,7 @@
       }
     },
     {
-      "text": "frontend error rate rose from 9 to 398 per mille.",
+      "text": "frontend error rate rose from 0.9% to 39.8%.",
       "check": {
         "type": "error_rate",
         "service": "frontend",
@@ -26,7 +26,7 @@
       }
     },
     {
-      "text": "frontend was healthy before: about 9 per mille errors.",
+      "text": "frontend was healthy before: about 0.9% errors.",
       "check": {
         "type": "error_rate",
         "service": "frontend",
@@ -36,7 +36,7 @@
       }
     },
     {
-      "text": "frontend started failing around unix time 1700000600.",
+      "text": "frontend started failing around 22:23:20 UTC.",
       "check": {
         "type": "onset",
         "service": "frontend",

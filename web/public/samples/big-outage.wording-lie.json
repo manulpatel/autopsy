@@ -1,0 +1,48 @@
+{
+  "title": "SAMPLE (templated, not AI): right checks, wrong sentences",
+  "claims": [
+    {
+      "text": "The gateway is where it all began.",
+      "check": {
+        "type": "root_cause",
+        "service": "currency"
+      }
+    },
+    {
+      "text": "chg-0 is the most likely cause.",
+      "check": {
+        "type": "top_change",
+        "change_id": "chg-2"
+      }
+    },
+    {
+      "text": "currency failed on 81.9% of requests.",
+      "check": {
+        "type": "error_rate",
+        "service": "currency",
+        "phase": "after",
+        "per_mille": 419,
+        "tolerance_per_mille": 20
+      }
+    },
+    {
+      "text": "currency already had 26.2% errors before.",
+      "check": {
+        "type": "error_rate",
+        "service": "currency",
+        "phase": "before",
+        "per_mille": 12,
+        "tolerance_per_mille": 20
+      }
+    },
+    {
+      "text": "currency started failing around 22:41:40 UTC.",
+      "check": {
+        "type": "onset",
+        "service": "currency",
+        "at_unix_secs": 1700000700,
+        "tolerance_secs": 10
+      }
+    }
+  ]
+}

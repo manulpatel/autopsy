@@ -11,6 +11,7 @@ engine, running in your browser as WebAssembly, check every claim.
 - `.autopsy` bundle: a compact, validated, versioned incident file (about 40 KB for the 8-service sample).
 - **Analysis engine** (Rust, deterministic): finds the service that broke first and ranks the changes that could have caused it, with numbers as proof.
 - **Claim checker**: each claim in an AI postmortem is `supported`, `contradicted` or `unverifiable`, with the real numbers.
+- **Wording check**: a separate field says whether the claim's sentence agrees with its own check (`matches`, `mismatch`, `not_checked`). A claim can be supported and still carry a wording mismatch, for example "errors reached 12%" next to a check of 31%. The verdict never depends on the sentence.
 - **Browser viewer**: the same engine as WebAssembly, no server. Service map, time slider, suspects, evidence, claims.
 - **Fake-incident generator** with a known cause and decoys, used to test the engine.
 - `autopsy-recorder analyze` command-line tool.
@@ -29,10 +30,13 @@ rustup target add wasm32-unknown-unknown
 cargo test --workspace --all-features
 cargo run -p autopsy-recorder -- analyze web/public/samples/shop-outage.autopsy \
     --postmortem web/public/samples/shop-outage.tampered.json
+# same incident, right checks but wrong sentences: 5 supported, 5 wording mismatches
+cargo run -p autopsy-recorder -- analyze web/public/samples/shop-outage.autopsy \
+    --postmortem web/public/samples/shop-outage.wording-lie.json
 
 # Make a new fake incident (known cause) and a sample postmortem
 cargo run -p autopsy-core --features synth --example synth -- --seed 7 \
-    --out my.autopsy --postmortem my.pm.json [--tampered]
+    --out my.autopsy --postmortem my.pm.json [--tampered | --wording-lie]
 
 # The browser viewer (needs the wasm-bindgen CLI; the script prints which version)
 ./scripts/build-wasm.sh
@@ -52,7 +56,10 @@ cd web && npm install && npm start
 ## Honest limits
 Ranking is a hypothesis with evidence, not proof of cause. "Rule out" re-ranks
 the other suspects; it does not simulate a world without that change. The engine
-checks each claim's structured assertion, not its prose.
+checks each claim's structured assertion. A separate wording check compares the sentence with that assertion, but only for numbers, times and names.
+The wording check does not catch a wrong direction ("errors fell" next to a rising number),
+negation ("did not fail") or vague sentences, and one right figure next to a wrong one still passes.
+It reads UTC clock times only.
 
 ## License
 MIT

@@ -2,9 +2,11 @@
   { "name": "Shop outage (8 services)", "bundle": "shop-outage.autopsy",
     "postmortems": [
       { "label": "Postmortem with true claims", "file": "shop-outage.honest.json" },
-      { "label": "Postmortem with false claims", "file": "shop-outage.tampered.json" } ] },
+      { "label": "Postmortem with false claims", "file": "shop-outage.tampered.json" },
+      { "label": "Right checks, wrong sentences", "file": "shop-outage.wording-lie.json" } ] },
   { "name": "Big outage (11 services)", "bundle": "big-outage.autopsy",
     "postmortems": [
       { "label": "Postmortem with true claims", "file": "big-outage.honest.json" },
-      { "label": "Postmortem with false claims", "file": "big-outage.tampered.json" } ] }
+      { "label": "Postmortem with false claims", "file": "big-outage.tampered.json" },
+      { "label": "Right checks, wrong sentences", "file": "big-outage.wording-lie.json" } ] }
 ]

@@ -1,0 +1,48 @@
+{
+  "title": "SAMPLE (templated, not AI): right checks, wrong sentences",
+  "claims": [
+    {
+      "text": "The gateway is where it all began.",
+      "check": {
+        "type": "root_cause",
+        "service": "frontend"
+      }
+    },
+    {
+      "text": "chg-1 is the most likely cause.",
+      "check": {
+        "type": "top_change",
+        "change_id": "chg-2"
+      }
+    },
+    {
+      "text": "frontend failed on 79.8% of requests.",
+      "check": {
+        "type": "error_rate",
+        "service": "frontend",
+        "phase": "after",
+        "per_mille": 398,
+        "tolerance_per_mille": 20
+      }
+    },
+    {
+      "text": "frontend already had 25.9% errors before.",
+      "check": {
+        "type": "error_rate",
+        "service": "frontend",
+        "phase": "before",
+        "per_mille": 9,
+        "tolerance_per_mille": 20
+      }
+    },
+    {
+      "text": "frontend started failing around 22:40:00 UTC.",
+      "check": {
+        "type": "onset",
+        "service": "frontend",
+        "at_unix_secs": 1700000600,
+        "tolerance_secs": 10
+      }
+    }
+  ]
+}
