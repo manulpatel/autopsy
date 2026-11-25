@@ -16,7 +16,7 @@ engine, running in your browser as WebAssembly, check every claim.
 - `autopsy-recorder analyze` command-line tool.
 
 ## Not built yet
-- OTLP receiver that records real OpenTelemetry Demo traffic (spec 05).
+- OTLP receiver that records real OpenTelemetry Demo traffic (spec 05: requirements and design written in `.kiro/specs/05-otlp-receiver/`, code not started).
 - MCP server so Kiro writes the postmortem itself.
 - Deploy to GitHub Pages has not been run yet.
 - Sample incidents are synthetic; thresholds are not yet tuned on real recordings.
