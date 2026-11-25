@@ -53,10 +53,19 @@ export interface Report {
 
 export type ClaimStatus = 'supported' | 'contradicted' | 'unverifiable';
 
+/** Does the claim's sentence say what its own check says? Separate from the verdict. */
+export type WordingStatus = 'matches' | 'mismatch' | 'not_checked';
+
+export interface Wording {
+  status: WordingStatus;
+  detail: string;
+}
+
 export interface ClaimResult {
   text: string;
   status: ClaimStatus;
   detail: string;
+  wording: Wording;
 }
 
 export interface BundleStats {

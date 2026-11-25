@@ -152,5 +152,24 @@ mod tests {
             serde_json::from_str(&check_inner(&sample(), &pm, "").expect("works")).expect("json");
         assert_eq!(out[0]["status"], "supported");
         assert_eq!(out[1]["status"], "unverifiable");
+        // The wording field crosses the WebAssembly boundary as JSON too.
+        // "x" names no change, so there is nothing to compare.
+        assert_eq!(out[0]["wording"]["status"], "not_checked");
+        assert!(out[0]["wording"]["detail"].is_string());
+    }
+
+    #[test]
+    fn a_wrong_sentence_shows_up_as_a_wording_mismatch() {
+        let report: serde_json::Value =
+            serde_json::from_str(&analyze_inner(&sample(), "").expect("works")).expect("json");
+        let top = report["ranking"][0]["change"].as_str().expect("id");
+        let other = report["unranked"][0]["change"].as_str().expect("decoy");
+        let pm = format!(
+            r#"{{"title":"t","claims":[{{"text":"{other} did it.","check":{{"type":"top_change","change_id":"{top}"}}}}]}}"#
+        );
+        let out: serde_json::Value =
+            serde_json::from_str(&check_inner(&sample(), &pm, "").expect("works")).expect("json");
+        assert_eq!(out[0]["status"], "supported"); // the check is right
+        assert_eq!(out[0]["wording"]["status"], "mismatch"); // the sentence is not
     }
 }

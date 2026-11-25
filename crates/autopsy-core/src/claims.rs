@@ -19,6 +19,7 @@ use crate::analysis::Report;
 use crate::change::ChangeId;
 use crate::ids::ServiceId;
 use crate::time::BUCKET_SECS;
+use crate::wording::{check_wording, Wording};
 
 pub const MAX_POSTMORTEM_BYTES: usize = 1024 * 1024;
 pub const MAX_CLAIMS: usize = 100;
@@ -92,6 +93,9 @@ pub struct ClaimResult {
     pub status: Status,
     /// Plain-language reason, with the actual numbers.
     pub detail: String,
+    /// Does the sentence say what the check says? Separate from `status`:
+    /// the verdict never depends on the sentence.
+    pub wording: Wording,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -152,7 +156,18 @@ pub fn parse_postmortem(bytes: &[u8]) -> Result<Postmortem, PostmortemError> {
 }
 
 /// Check every claim against the report (which comes from the bundle).
+///
+/// Each result has a verdict (from the checked assertion only) and a
+/// `wording` (does the sentence agree with the assertion).
 pub fn check_postmortem(report: &Report, postmortem: &Postmortem) -> Vec<ClaimResult> {
+    // Every change id the report knows, so a sentence naming a different
+    // change than its check can be flagged.
+    let known_changes: Vec<&ChangeId> = report
+        .ranking
+        .iter()
+        .map(|r| &r.change)
+        .chain(report.unranked.iter().map(|u| &u.change))
+        .collect();
     postmortem
         .claims
         .iter()
@@ -162,6 +177,7 @@ pub fn check_postmortem(report: &Report, postmortem: &Postmortem) -> Vec<ClaimRe
                 text: claim.text.clone(),
                 status,
                 detail,
+                wording: check_wording(&claim.text, &claim.check, &known_changes),
             }
         })
         .collect()
@@ -364,7 +380,7 @@ fn describe_status(status: crate::analysis::ServiceStatus) -> &'static str {
 }
 
 /// 310 -> "31.0%".
-fn percent(per_mille: u64) -> String {
+pub(crate) fn percent(per_mille: u64) -> String {
     format!("{}.{}%", per_mille / 10, per_mille % 10)
 }
 
@@ -431,6 +447,7 @@ mod tests {
         use super::*;
         use crate::analysis::analyze;
         use crate::synth::{generate, SynthConfig, SynthIncident};
+        use crate::wording::WordingStatus;
 
         fn setup() -> (SynthIncident, Report) {
             let inc = generate(&SynthConfig::default()).expect("valid");
@@ -439,14 +456,130 @@ mod tests {
         }
 
         fn one(report: &Report, check: Check) -> ClaimResult {
+            one_with_text(report, "claim", check)
+        }
+
+        fn one_with_text(report: &Report, text: &str, check: Check) -> ClaimResult {
             let pm = Postmortem {
                 title: "t".to_owned(),
                 claims: vec![Claim {
-                    text: "claim".to_owned(),
+                    text: text.to_owned(),
                     check,
                 }],
             };
             check_postmortem(report, &pm).remove(0)
+        }
+
+        /// One check of every kind, about the true root cause.
+        fn every_kind_of_check(inc: &SynthIncident, report: &Report) -> Vec<Check> {
+            let root = inc.truth.root_service.clone();
+            let after = report
+                .service(&root)
+                .and_then(|s| s.after.error_per_mille)
+                .unwrap_or(0);
+            vec![
+                Check::RootCause {
+                    service: root.clone(),
+                },
+                Check::TopChange {
+                    change_id: inc.truth.change_id.clone(),
+                },
+                Check::ErrorRate {
+                    service: root.clone(),
+                    phase: Phase::After,
+                    per_mille: after,
+                    tolerance_per_mille: 20,
+                },
+                Check::Onset {
+                    service: root,
+                    at_unix_secs: inc.truth.onset.secs(),
+                    tolerance_secs: 10,
+                },
+            ]
+        }
+
+        // W4: the sentence can change the wording, never the verdict.
+        #[test]
+        fn the_sentence_never_changes_the_verdict() {
+            let (inc, report) = setup();
+            let sentences = [
+                "",
+                "payment 12% at 14:03",
+                "chg-999 is to blame, says unix 1700000000",
+                "é≈ 99999999999999999999999999%",
+            ];
+            for check in every_kind_of_check(&inc, &report) {
+                let baseline = one_with_text(&report, "", check.clone());
+                for sentence in sentences {
+                    let other = one_with_text(&report, sentence, check.clone());
+                    assert_eq!(other.status, baseline.status);
+                    assert_eq!(other.detail, baseline.detail);
+                }
+            }
+        }
+
+        proptest::proptest! {
+            #![proptest_config(proptest::prelude::ProptestConfig::with_cases(16))]
+
+            // W4 again, with arbitrary sentences.
+            #[test]
+            fn any_sentence_leaves_the_verdict_alone(text in ".{0,120}") {
+                let (inc, report) = setup();
+                for check in every_kind_of_check(&inc, &report) {
+                    let baseline = one_with_text(&report, "", check.clone());
+                    let other = one_with_text(&report, &text, check);
+                    proptest::prop_assert_eq!(other.status, baseline.status);
+                    proptest::prop_assert_eq!(other.detail, baseline.detail);
+                }
+            }
+        }
+
+        #[test]
+        fn a_wrong_sentence_is_flagged_even_when_the_check_is_right() {
+            let (inc, report) = setup();
+            let root = inc.truth.root_service.as_str().to_owned();
+            let after = report
+                .service(&inc.truth.root_service)
+                .and_then(|s| s.after.error_per_mille)
+                .expect("had traffic");
+            let check = Check::ErrorRate {
+                service: inc.truth.root_service.clone(),
+                phase: Phase::After,
+                per_mille: after,
+                tolerance_per_mille: 20,
+            };
+            let honest = one_with_text(
+                &report,
+                &format!("{root} failed on {} of requests.", percent(after)),
+                check.clone(),
+            );
+            assert_eq!(honest.status, Status::Supported);
+            assert_eq!(honest.wording.status, WordingStatus::Matches);
+
+            // Same check, so the same verdict, but the sentence lies.
+            let lie = one_with_text(&report, &format!("{root} failed on 3% of requests."), check);
+            assert_eq!(lie.status, Status::Supported);
+            assert_eq!(lie.wording.status, WordingStatus::Mismatch);
+        }
+
+        #[test]
+        fn a_sentence_naming_another_change_is_flagged() {
+            let (inc, report) = setup();
+            let decoy = report
+                .unranked
+                .first()
+                .map(|u| u.change.clone())
+                .expect("there are decoys");
+            let check = Check::TopChange {
+                change_id: inc.truth.change_id.clone(),
+            };
+            let result = one_with_text(
+                &report,
+                &format!("{} caused the outage.", decoy.as_str()),
+                check,
+            );
+            assert_eq!(result.status, Status::Supported); // the check is right
+            assert_eq!(result.wording.status, WordingStatus::Mismatch);
         }
 
         fn svc(name: &str) -> ServiceId {

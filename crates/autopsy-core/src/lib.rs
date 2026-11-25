@@ -21,6 +21,7 @@ pub mod red;
 #[cfg(feature = "synth")]
 pub mod synth;
 pub mod time;
+pub mod wording;
 
 #[cfg(test)]
 mod test_support;
@@ -35,6 +36,7 @@ pub use histogram::{bucket_bounds, bucket_index, LogHistogram, Permille, NUM_BUC
 pub use ids::{EdgeKey, ServiceId};
 pub use red::RedStats;
 pub use time::{BucketTs, BUCKET_SECS};
+pub use wording::{Wording, WordingStatus};
 
 #[cfg(test)]
 mod tests {

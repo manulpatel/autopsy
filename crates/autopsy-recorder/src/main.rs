@@ -13,6 +13,7 @@ use std::error::Error;
 
 use autopsy_core::analysis::{Report, ServiceStatus};
 use autopsy_core::claims::{ClaimResult, Status};
+use autopsy_core::WordingStatus;
 use autopsy_core::{analyze, check_postmortem, decode, parse_postmortem, ChangeId};
 
 const USAGE: &str = "usage:\n  autopsy-recorder analyze FILE.autopsy [--postmortem FILE.json] [--exclude ID[,ID...]] [--json]";
@@ -165,13 +166,22 @@ fn print_claims(results: &[ClaimResult]) {
             Status::Unverifiable => "UNVERIFIABLE",
         };
         println!("  [{tag}] {}\n               {}", r.text, r.detail);
+        // Only mismatches are worth a line; "matches" and "not checked" stay quiet.
+        if r.wording.status == WordingStatus::Mismatch {
+            println!("               WORDING MISMATCH: {}", r.wording.detail);
+        }
     }
+    let mismatches = results
+        .iter()
+        .filter(|r| r.wording.status == WordingStatus::Mismatch)
+        .count();
     let count = |wanted: Status| results.iter().filter(|r| r.status == wanted).count();
     println!(
-        "\n  {} supported, {} contradicted, {} unverifiable",
+        "\n  {} supported, {} contradicted, {} unverifiable, {} wording mismatches",
         count(Status::Supported),
         count(Status::Contradicted),
-        count(Status::Unverifiable)
+        count(Status::Unverifiable),
+        mismatches
     );
 }
 
