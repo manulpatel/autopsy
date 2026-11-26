@@ -44,6 +44,15 @@ pub struct ChangeEvent {
     pub kind: ChangeKind,
     /// Human text, e.g. "paymentFailure: off -> on".
     pub description: String,
+    /// The change this one undoes (flag turned back off, deploy rolled back).
+    ///
+    /// `Bundle::new` requires the target to exist and to be strictly earlier
+    /// in time, and each change can be undone by at most one other change.
+    /// `default` lets bundles written before this field existed load as
+    /// `None`; `skip_serializing_if` keeps bundles without reverts
+    /// byte-identical to the old format, so the format version stays 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reverts: Option<ChangeId>,
 }
 
 /// A trace id: exactly 32 lowercase hexadecimal characters.
@@ -119,6 +128,43 @@ mod tests {
             serde_json::to_string(&ok).expect("serializes"),
             "\"0123456789abcdef0123456789abcdef\""
         );
+    }
+
+    fn example_change(reverts: Option<&str>) -> ChangeEvent {
+        ChangeEvent {
+            id: ChangeId::new("chg-2"),
+            at_unix_secs: 1_700_000_100,
+            services: vec![ServiceId::new("payment")],
+            kind: ChangeKind::FeatureFlag,
+            description: "paymentFailure: on -> off".to_owned(),
+            reverts: reverts.map(ChangeId::new),
+        }
+    }
+
+    #[test]
+    fn reverts_is_left_out_of_the_json_when_empty() {
+        let json = serde_json::to_string(&example_change(None)).expect("serializes");
+        assert!(
+            !json.contains("reverts"),
+            "old format must not change: {json}"
+        );
+    }
+
+    #[test]
+    fn reverts_is_written_and_read_back_when_present() {
+        let change = example_change(Some("chg-1"));
+        let json = serde_json::to_string(&change).expect("serializes");
+        assert!(json.contains(r#""reverts":"chg-1""#));
+        let back: ChangeEvent = serde_json::from_str(&json).expect("parses");
+        assert_eq!(back, change);
+    }
+
+    #[test]
+    fn json_written_before_the_field_existed_still_reads() {
+        let old =
+            r#"{"id":"chg-1","at_unix_secs":5,"services":["a"],"kind":"deploy","description":"d"}"#;
+        let change: ChangeEvent = serde_json::from_str(old).expect("old shape parses");
+        assert_eq!(change.reverts, None);
     }
 
     #[test]

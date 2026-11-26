@@ -498,6 +498,7 @@ fn build_changes(
                 .collect(),
             kind: draft.kind,
             description: draft.text,
+            reverts: None,
         })
         .collect();
 

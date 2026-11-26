@@ -6,7 +6,7 @@
 //! deliberately does not implement `Deserialize`, so nobody can build an
 //! unchecked one straight from JSON.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -321,8 +321,38 @@ fn check_changes(changes: &mut [ChangeEvent]) -> Result<(), ValidationError> {
             });
         }
     }
+    check_reverts(changes)?;
     // Ids are unique, so (time, id) is a total order: the result is deterministic.
     changes.sort_by(|a, b| (a.at_unix_secs, &a.id).cmp(&(b.at_unix_secs, &b.id)));
+    Ok(())
+}
+
+/// Rules for `reverts`. Ids are already known to be unique.
+///
+/// A target must be STRICTLY earlier in time. Time only goes up along a
+/// revert link, so a cycle (A undoes B, B undoes A) cannot exist, and no
+/// separate cycle search is needed.
+fn check_reverts(changes: &[ChangeEvent]) -> Result<(), ValidationError> {
+    let times: BTreeMap<&ChangeId, i64> = changes.iter().map(|c| (&c.id, c.at_unix_secs)).collect();
+    let mut already_reverted: BTreeSet<&ChangeId> = BTreeSet::new();
+    for change in changes {
+        let Some(target) = &change.reverts else {
+            continue;
+        };
+        if target == &change.id {
+            return Err(ValidationError::RevertsItself);
+        }
+        let Some(target_time) = times.get(target) else {
+            return Err(ValidationError::UnknownRevertTarget);
+        };
+        if *target_time >= change.at_unix_secs {
+            return Err(ValidationError::RevertNotEarlier);
+        }
+        // `insert` returns false when something already reverted this target.
+        if !already_reverted.insert(target) {
+            return Err(ValidationError::RevertedTwice);
+        }
+    }
     Ok(())
 }
 
@@ -386,7 +416,19 @@ mod tests {
             services: services.iter().map(|s| svc(s)).collect(),
             kind: ChangeKind::Deploy,
             description: "test change".to_owned(),
+            reverts: None,
         }
+    }
+
+    /// A change that undoes `target`.
+    fn reverting(id: &str, at: i64, target: &str) -> ChangeEvent {
+        let mut c = change(id, at, &["a"]);
+        c.reverts = Some(ChangeId::new(target));
+        c
+    }
+
+    fn changes_only(changes: Vec<ChangeEvent>) -> Result<Bundle, ValidationError> {
+        build(vec![], vec![], changes, vec![])
     }
 
     fn exemplar(name: &str, bucket_index: i64, how_many: usize) -> ExemplarEntry {
@@ -666,6 +708,69 @@ mod tests {
         );
     }
 
+    // ----- reverts -----
+
+    #[test]
+    fn a_change_can_undo_an_earlier_change() {
+        let b = changes_only(vec![change("on", 100, &["a"]), reverting("off", 200, "on")])
+            .expect("valid");
+        let off = b.changes().iter().find(|c| c.id.as_str() == "off");
+        assert_eq!(
+            off.and_then(|c| c.reverts.as_ref()).map(ChangeId::as_str),
+            Some("on")
+        );
+    }
+
+    #[test]
+    fn a_chain_of_reverts_is_allowed() {
+        // C undoes B, which undid A: "revert the revert".
+        let r = changes_only(vec![
+            change("a", 100, &["a"]),
+            reverting("b", 200, "a"),
+            reverting("c", 300, "b"),
+        ]);
+        assert!(r.is_ok());
+    }
+
+    #[test]
+    fn a_revert_of_an_unknown_change_is_rejected() {
+        let r = changes_only(vec![reverting("off", 200, "nope")]);
+        assert_eq!(r.err(), Some(ValidationError::UnknownRevertTarget));
+    }
+
+    #[test]
+    fn a_change_cannot_revert_itself() {
+        let r = changes_only(vec![reverting("x", 200, "x")]);
+        assert_eq!(r.err(), Some(ValidationError::RevertsItself));
+    }
+
+    #[test]
+    fn the_target_must_be_strictly_earlier() {
+        let same_time = changes_only(vec![change("on", 100, &["a"]), reverting("off", 100, "on")]);
+        assert_eq!(same_time.err(), Some(ValidationError::RevertNotEarlier));
+        let target_later =
+            changes_only(vec![change("on", 300, &["a"]), reverting("off", 200, "on")]);
+        assert_eq!(target_later.err(), Some(ValidationError::RevertNotEarlier));
+    }
+
+    #[test]
+    fn a_cycle_cannot_be_built() {
+        // A undoes B and B undoes A. Whichever is later in time would have
+        // to undo something later than itself, so one link always fails.
+        let r = changes_only(vec![reverting("a", 100, "b"), reverting("b", 200, "a")]);
+        assert_eq!(r.err(), Some(ValidationError::RevertNotEarlier));
+    }
+
+    #[test]
+    fn a_change_cannot_be_undone_twice() {
+        let r = changes_only(vec![
+            change("on", 100, &["a"]),
+            reverting("off-1", 200, "on"),
+            reverting("off-2", 300, "on"),
+        ]);
+        assert_eq!(r.err(), Some(ValidationError::RevertedTwice));
+    }
+
     // ----- size and text limits -----
 
     #[test]
@@ -733,6 +838,24 @@ mod tests {
             let shuffled = Bundle::new(parts.window, series, edges, changes, exemplars)
                 .expect("a shuffle of valid parts is valid");
             prop_assert_eq!(in_given_order, shuffled);
+        }
+
+        // R1: in every valid bundle, a revert points at a change that exists
+        // and is strictly earlier, and no change is undone twice. (So a
+        // cycle is impossible: time only goes up along a revert link.)
+        #[test]
+        fn reverts_always_point_to_an_earlier_change(parts in arb_parts()) {
+            let b = parts.build();
+            let mut targets = BTreeSet::new();
+            for c in b.changes() {
+                if let Some(t) = &c.reverts {
+                    let target_time = b.changes().iter().find(|x| &x.id == t).map(|x| x.at_unix_secs);
+                    let earlier = target_time.is_some_and(|tt| tt < c.at_unix_secs);
+                    let first_time = targets.insert(t.clone());
+                    prop_assert!(earlier);
+                    prop_assert!(first_time);
+                }
+            }
         }
 
         // Every bundle the strategy builds has its vectors sorted and unique.

@@ -64,71 +64,100 @@ pub fn arb_parts() -> impl Strategy<Value = Parts> {
             ),
             0..6,
         ),
+        // One coin flip per change: "does this change undo an earlier one?"
+        proptest::collection::vec(any::<bool>(), 6),
     )
-        .prop_map(|(n_buckets, series_map, edge_map, change_map)| {
-            let window = Window {
-                start: bucket(0),
-                end: bucket(n_buckets),
-            };
+        .prop_map(
+            |(n_buckets, series_map, edge_map, change_map, revert_flags)| {
+                let window = Window {
+                    start: bucket(0),
+                    end: bucket(n_buckets),
+                };
 
-            let mut series = Vec::new();
-            let mut exemplars = Vec::new();
-            let mut next_trace: u128 = 1;
-            for ((svc, b), stats) in series_map {
-                if b >= n_buckets {
-                    continue;
-                }
-                if stats.errors() > 0 {
-                    let id = TraceId::parse(&format!("{next_trace:032x}")).expect("valid hex id");
-                    next_trace += 1;
-                    exemplars.push(ExemplarEntry {
+                let mut series = Vec::new();
+                let mut exemplars = Vec::new();
+                let mut next_trace: u128 = 1;
+                for ((svc, b), stats) in series_map {
+                    if b >= n_buckets {
+                        continue;
+                    }
+                    if stats.errors() > 0 {
+                        let id =
+                            TraceId::parse(&format!("{next_trace:032x}")).expect("valid hex id");
+                        next_trace += 1;
+                        exemplars.push(ExemplarEntry {
+                            service: ServiceId::new(NAMES[svc]),
+                            bucket: bucket(b),
+                            error_traces: vec![id],
+                        });
+                    }
+                    series.push(SeriesEntry {
                         service: ServiceId::new(NAMES[svc]),
                         bucket: bucket(b),
-                        error_traces: vec![id],
+                        stats,
                     });
                 }
-                series.push(SeriesEntry {
-                    service: ServiceId::new(NAMES[svc]),
-                    bucket: bucket(b),
-                    stats,
-                });
+
+                let edges = edge_map
+                    .into_iter()
+                    .filter(|((caller, callee, b), _)| caller != callee && *b < n_buckets)
+                    .map(|((caller, callee, b), stats)| EdgeEntry {
+                        edge: EdgeKey {
+                            caller: ServiceId::new(NAMES[caller]),
+                            callee: ServiceId::new(NAMES[callee]),
+                        },
+                        bucket: bucket(b),
+                        stats,
+                    })
+                    .collect();
+
+                let mut changes: Vec<ChangeEvent> = change_map
+                    .into_iter()
+                    .map(|(id_number, (offset_secs, service_set))| ChangeEvent {
+                        id: ChangeId::new(format!("chg-{id_number}")),
+                        at_unix_secs: BASE_SECS + offset_secs,
+                        services: service_set
+                            .into_iter()
+                            .map(|i| ServiceId::new(NAMES[i]))
+                            .collect(),
+                        kind: ChangeKind::Deploy,
+                        description: format!("change {id_number}"),
+                        reverts: None,
+                    })
+                    .collect();
+                add_reverts(&mut changes, &revert_flags);
+
+                Parts {
+                    window,
+                    series,
+                    edges,
+                    changes,
+                    exemplars,
+                }
+            },
+        )
+}
+
+/// Make some changes undo an earlier one, always keeping the rules:
+/// the target is strictly earlier and is undone at most once.
+fn add_reverts(changes: &mut [ChangeEvent], flags: &[bool]) {
+    changes.sort_by(|a, b| (a.at_unix_secs, &a.id).cmp(&(b.at_unix_secs, &b.id)));
+    let mut undone = vec![false; changes.len()];
+    for i in 0..changes.len() {
+        if !flags.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        // Walk back from the change just before this one to the first
+        // strictly earlier change that nobody has undone yet.
+        for j in (0..i).rev() {
+            if changes[j].at_unix_secs < changes[i].at_unix_secs && !undone[j] {
+                undone[j] = true;
+                let target = changes[j].id.clone();
+                changes[i].reverts = Some(target);
+                break;
             }
-
-            let edges = edge_map
-                .into_iter()
-                .filter(|((caller, callee, b), _)| caller != callee && *b < n_buckets)
-                .map(|((caller, callee, b), stats)| EdgeEntry {
-                    edge: EdgeKey {
-                        caller: ServiceId::new(NAMES[caller]),
-                        callee: ServiceId::new(NAMES[callee]),
-                    },
-                    bucket: bucket(b),
-                    stats,
-                })
-                .collect();
-
-            let changes = change_map
-                .into_iter()
-                .map(|(id_number, (offset_secs, service_set))| ChangeEvent {
-                    id: ChangeId::new(format!("chg-{id_number}")),
-                    at_unix_secs: BASE_SECS + offset_secs,
-                    services: service_set
-                        .into_iter()
-                        .map(|i| ServiceId::new(NAMES[i]))
-                        .collect(),
-                    kind: ChangeKind::Deploy,
-                    description: format!("change {id_number}"),
-                })
-                .collect();
-
-            Parts {
-                window,
-                series,
-                edges,
-                changes,
-                exemplars,
-            }
-        })
+        }
+    }
 }
 
 /// A random valid bundle.
@@ -161,6 +190,7 @@ pub fn sample_bundle() -> Bundle {
         services: vec![ServiceId::new("payment")],
         kind: ChangeKind::FeatureFlag,
         description: "paymentFailure: off -> on".to_owned(),
+        reverts: None,
     }];
     let window = Window {
         start: bucket(0),

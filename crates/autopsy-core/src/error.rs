@@ -48,6 +48,18 @@ pub enum ValidationError {
     #[error("a change event must affect at least one service")]
     EmptyChangeServices,
 
+    #[error("a change reverts a change id that is not in the bundle")]
+    UnknownRevertTarget,
+
+    #[error("a change cannot revert itself")]
+    RevertsItself,
+
+    #[error("a change can only revert a strictly earlier change")]
+    RevertNotEarlier,
+
+    #[error("a change is reverted by more than one change")]
+    RevertedTwice,
+
     #[error("{what} is longer than {max} bytes")]
     TooLong { what: &'static str, max: usize },
 

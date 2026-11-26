@@ -145,6 +145,24 @@ mod tests {
         assert_eq!(Bundle::decode(&bytes).expect("decodes"), b);
     }
 
+    /// The two shipped sample files were written before `reverts` existed.
+    /// They must still open, and writing them back must give the very same
+    /// JSON bytes: the field is skipped when empty, so the format did not change.
+    #[test]
+    fn old_sample_files_still_load_and_re_encode_identically() {
+        let samples: [&[u8]; 2] = [
+            include_bytes!("../../../web/public/samples/shop-outage.autopsy"),
+            include_bytes!("../../../web/public/samples/big-outage.autopsy"),
+        ];
+        for original in samples {
+            let json_before = gunzip_bounded(original, MAX_DECOMPRESSED_BYTES).expect("inflates");
+            let bundle = decode(original).expect("an old file still loads");
+            assert!(bundle.changes().iter().all(|c| c.reverts.is_none()));
+            let json_after = serde_json::to_vec(&bundle).expect("serializes");
+            assert_eq!(json_after, json_before);
+        }
+    }
+
     #[test]
     fn json_bytes_are_identical_on_every_run() {
         let b = sample_bundle();

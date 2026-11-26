@@ -152,13 +152,14 @@ fn sample_postmortem(incident: &SynthIncident, mode: Mode) -> Result<Postmortem,
             // Same right checks as Honest. Each sentence is moved far from
             // its check: another service, another change, another number,
             // another time.
-            let far_after = if after >= 500 { after - 400 } else { after + 400 };
+            let far_after = if after >= 500 {
+                after - 400
+            } else {
+                after + 400
+            };
             let far_before = before + 250;
             vec![
-                claim(
-                    "The gateway is where it all began.".to_owned(),
-                    root_check,
-                ),
+                claim("The gateway is where it all began.".to_owned(), root_check),
                 claim(
                     format!("{} is the most likely cause.", decoy.as_str()),
                     top_check,
@@ -214,7 +215,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--postmortem" => postmortem_path = Some(value(&mut args, "--postmortem")?),
             "--tampered" | "--wording-lie" => {
                 if mode != Mode::Honest {
-                    return Err(format!("use only one of --tampered and --wording-lie\n{USAGE}").into());
+                    return Err(
+                        format!("use only one of --tampered and --wording-lie\n{USAGE}").into(),
+                    );
                 }
                 mode = if arg == "--tampered" {
                     Mode::Tampered
