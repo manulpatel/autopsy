@@ -84,6 +84,8 @@ export interface BundleJson {
     services: string[];
     kind: string;
     description: string;
+    /** The earlier change this one undoes. Absent when it undoes nothing. */
+    reverts?: string;
   }[];
 }
 

@@ -7,7 +7,7 @@ per call edge, records change events (flag flips, deploys), and writes a
 process: memory is bounded and overload is signalled with HTTP 503, never with
 unbounded growth.
 Out of scope here (later specs): reading the demo's `flagd` flag file
-(spec 06), the MCP server, metrics and logs, OTLP/gRPC, OTLP/JSON.
+(a later spec; the number 06 is taken by the wording check), the MCP server, metrics and logs, OTLP/gRPC, OTLP/JSON.
 ## Glossary
 - **Span**: one timed operation (one request handled by one service).
 - **OTLP/HTTP**: the OpenTelemetry wire protocol over HTTP POST.
@@ -61,8 +61,8 @@ Startup SHALL fail with a clear message if `retained buckets x services` or `ret
 3. Retention SHALL be measured from the newest accepted span, not from the clock.
 ### R7 — Change events
 1. `POST /changes` with `Content-Type: application/json` SHALL record one `ChangeEvent`. Any other content type SHALL get `415`. (A web page in the browser cannot send `application/json` across sites without permission, so a malicious page cannot forge changes.)
-2. Body: `{ "id"?: string, "at_unix_secs"?: i64, "services": [string], "kind": "feature_flag"|"deploy"|"config"|"other", "description": string }`. A missing `id` becomes `chg-<n>`; a missing time becomes the arrival time.
-3. The same rules as `Bundle::new` SHALL be checked at once, so a bad change gets `400` now, not a failed export later.
+2. Body: `{ "id"?: string, "at_unix_secs"?: i64, "services": [string], "kind": "feature_flag"|"deploy"|"config"|"other", "description": string, "reverts"?: string }`. A missing `id` becomes `chg-<n>`; a missing time becomes the arrival time. `reverts` names an earlier change this one undoes (flag turned back off, deploy rolled back).
+3. The same rules as `Bundle::new` SHALL be checked at once, so a bad change gets `400` now, not a failed export later. For `reverts` that means: the target SHALL already be recorded, SHALL be strictly earlier in time, SHALL NOT be the change itself, and SHALL NOT already be undone by another change. (Amended 2026-11-26; the same rules are enforced by `Bundle::new` as `check_reverts`.)
 4. The queue rules of R2 apply (`503` when full).
 ### R8 — Status and export
 1. `GET /status` SHALL return JSON with every counter (accepted, rejected, dropped by reason) and current structure sizes.
