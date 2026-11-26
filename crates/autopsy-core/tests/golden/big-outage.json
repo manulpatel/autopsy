@@ -1,0 +1,460 @@
+{
+  "report": {
+    "incident_onset": 1700000700,
+    "notes": [],
+    "ranking": [
+      {
+        "at_unix_secs": 1700000674,
+        "change": "chg-2",
+        "description": "currency-fault: off -> on",
+        "kind": "feature_flag",
+        "score": 625,
+        "seconds_before_onset": 36,
+        "service": "currency"
+      }
+    ],
+    "root_candidates": [
+      "currency"
+    ],
+    "services": [
+      {
+        "after": {
+          "error_per_mille": 10,
+          "errors": 30,
+          "p50_us": 21503,
+          "p95_us": 25599,
+          "requests": 2872
+        },
+        "before": {
+          "error_per_mille": 13,
+          "errors": 52,
+          "p50_us": 21503,
+          "p95_us": 25599,
+          "requests": 3988
+        },
+        "example_traces": [
+          "796bdafaf97f2a9003e4261f4536218f",
+          "e9849ddab4cba1bfd96efdd0f7378812",
+          "b035935ebf48d3ae924476a9342ad5c0"
+        ],
+        "is_root_candidate": false,
+        "onset": null,
+        "service": "ads",
+        "signal": null,
+        "status": "healthy"
+      },
+      {
+        "after": {
+          "error_per_mille": 289,
+          "errors": 513,
+          "p50_us": 51199,
+          "p95_us": 63487,
+          "requests": 1771
+        },
+        "before": {
+          "error_per_mille": 6,
+          "errors": 15,
+          "p50_us": 21503,
+          "p95_us": 25599,
+          "requests": 2467
+        },
+        "example_traces": [
+          "abfb14e014a7581ea2d7f1d3bd704192",
+          "513cc6d76085d489a54b0b023d14df68",
+          "3e38bd8c491d160e9cd91938fd280f58"
+        ],
+        "is_root_candidate": false,
+        "onset": 1700000700,
+        "service": "cart",
+        "signal": "both",
+        "status": "anomalous"
+      },
+      {
+        "after": {
+          "error_per_mille": 12,
+          "errors": 12,
+          "p50_us": 38911,
+          "p95_us": 47103,
+          "requests": 1000
+        },
+        "before": {
+          "error_per_mille": 10,
+          "errors": 14,
+          "p50_us": 38911,
+          "p95_us": 47103,
+          "requests": 1400
+        },
+        "example_traces": [
+          "856bf8b52c968b23c37fc4c1d8e0ff44",
+          "1045450046ae8fa19ea575204931e666",
+          "f7f37382aee860adea54e1cf0ed98117"
+        ],
+        "is_root_candidate": false,
+        "onset": null,
+        "service": "catalog",
+        "signal": null,
+        "status": "healthy"
+      },
+      {
+        "after": {
+          "error_per_mille": 5,
+          "errors": 6,
+          "p50_us": 25599,
+          "p95_us": 29695,
+          "requests": 1127
+        },
+        "before": {
+          "error_per_mille": 6,
+          "errors": 11,
+          "p50_us": 23551,
+          "p95_us": 29695,
+          "requests": 1574
+        },
+        "example_traces": [
+          "aba75f1a5f6da836c3ad78675bdcb68e",
+          "d1bf08eaa3f61bfb717860fb9dd3d870",
+          "b7ed4b2cc84461b79f7571a83d1b2b38"
+        ],
+        "is_root_candidate": false,
+        "onset": null,
+        "service": "checkout",
+        "signal": null,
+        "status": "healthy"
+      },
+      {
+        "after": {
+          "error_per_mille": 419,
+          "errors": 419,
+          "p50_us": 63487,
+          "p95_us": 77823,
+          "requests": 1000
+        },
+        "before": {
+          "error_per_mille": 12,
+          "errors": 18,
+          "p50_us": 21503,
+          "p95_us": 25599,
+          "requests": 1400
+        },
+        "example_traces": [
+          "ad6bde348c0b2d72ffb18d2d9f1fb513",
+          "002bb28834cb47a6898674dbc4b5c15a",
+          "3ec7c098167e4da601ec698d32c806b5"
+        ],
+        "is_root_candidate": true,
+        "onset": 1700000700,
+        "service": "currency",
+        "signal": "both",
+        "status": "anomalous"
+      },
+      {
+        "after": {
+          "error_per_mille": 7,
+          "errors": 42,
+          "p50_us": 47103,
+          "p95_us": 55295,
+          "requests": 5985
+        },
+        "before": {
+          "error_per_mille": 7,
+          "errors": 64,
+          "p50_us": 47103,
+          "p95_us": 55295,
+          "requests": 8253
+        },
+        "example_traces": [
+          "02bf27f8c7b25c30a984c22d4b8a0c2b",
+          "6a365debf8432d9605e8255288c55cb7",
+          "92cf369ed295a87238c99d048c06fd99"
+        ],
+        "is_root_candidate": false,
+        "onset": null,
+        "service": "email",
+        "signal": null,
+        "status": "healthy"
+      },
+      {
+        "after": {
+          "error_per_mille": 8,
+          "errors": 34,
+          "p50_us": 8703,
+          "p95_us": 10751,
+          "requests": 4136
+        },
+        "before": {
+          "error_per_mille": 9,
+          "errors": 54,
+          "p50_us": 8703,
+          "p95_us": 10751,
+          "requests": 5636
+        },
+        "example_traces": [
+          "1d4db3166720c75c3722d752ba7096c2",
+          "8e5b2a8d14b75e59b68c2052d02a3a61",
+          "931733a55cdc2504a8e6b9d796de19e0"
+        ],
+        "is_root_candidate": false,
+        "onset": null,
+        "service": "frontend",
+        "signal": null,
+        "status": "healthy"
+      },
+      {
+        "after": {
+          "error_per_mille": 200,
+          "errors": 1004,
+          "p50_us": 94207,
+          "p95_us": 110591,
+          "requests": 5000
+        },
+        "before": {
+          "error_per_mille": 7,
+          "errors": 52,
+          "p50_us": 47103,
+          "p95_us": 59391,
+          "requests": 6913
+        },
+        "example_traces": [
+          "0e97710c970b96c30df08043219d84b1",
+          "0a9b929a3ce5d93cdcb070081bff04de",
+          "3c6e996f1415110e89d13b03adb171d7"
+        ],
+        "is_root_candidate": false,
+        "onset": 1700000700,
+        "service": "gateway",
+        "signal": "both",
+        "status": "anomalous"
+      },
+      {
+        "after": {
+          "error_per_mille": 10,
+          "errors": 22,
+          "p50_us": 4863,
+          "p95_us": 5887,
+          "requests": 2052
+        },
+        "before": {
+          "error_per_mille": 11,
+          "errors": 34,
+          "p50_us": 4863,
+          "p95_us": 5887,
+          "requests": 2890
+        },
+        "example_traces": [
+          "1d79fe170405fd3826b474e5b1523612",
+          "c541260468d5dfb460abb06c9934bc97",
+          "f70b5277b1f6ec18a116c5e7d22b8a0e"
+        ],
+        "is_root_candidate": false,
+        "onset": null,
+        "service": "payment",
+        "signal": null,
+        "status": "healthy"
+      },
+      {
+        "after": {
+          "error_per_mille": 10,
+          "errors": 11,
+          "p50_us": 34815,
+          "p95_us": 38911,
+          "requests": 1085
+        },
+        "before": {
+          "error_per_mille": 8,
+          "errors": 13,
+          "p50_us": 34815,
+          "p95_us": 38911,
+          "requests": 1518
+        },
+        "example_traces": [
+          "56bd87162f30c5e4b1418d7959fb1a5a",
+          "00f65b84af3982c8f88c609362a711d6",
+          "63f223cf13f44dcfd2f24890b95a1422"
+        ],
+        "is_root_candidate": false,
+        "onset": null,
+        "service": "recommendation",
+        "signal": null,
+        "status": "healthy"
+      },
+      {
+        "after": {
+          "error_per_mille": 10,
+          "errors": 21,
+          "p50_us": 19455,
+          "p95_us": 23551,
+          "requests": 1957
+        },
+        "before": {
+          "error_per_mille": 11,
+          "errors": 30,
+          "p50_us": 19455,
+          "p95_us": 23551,
+          "requests": 2702
+        },
+        "example_traces": [
+          "8a5913715bd40237da78f09f7f3506a3",
+          "ddf208a6afa228bd72051c3d01bcc7db",
+          "dbddea7c5c959177c0218006c92e9fdb"
+        ],
+        "is_root_candidate": false,
+        "onset": null,
+        "service": "shipping",
+        "signal": null,
+        "status": "healthy"
+      }
+    ],
+    "unranked": [
+      {
+        "change": "chg-3",
+        "reason": "no_matching_service"
+      },
+      {
+        "change": "chg-1",
+        "reason": "no_matching_service"
+      },
+      {
+        "change": "chg-0",
+        "reason": "no_matching_service"
+      }
+    ],
+    "window": {
+      "end": 1700001200,
+      "start": 1700000000
+    }
+  },
+  "claims": {
+    "honest": [
+      {
+        "detail": "currency is the root-cause service: it broke and none of its callees did.",
+        "status": "supported",
+        "text": "The incident started in currency, not in its callers.",
+        "wording": {
+          "detail": "The sentence names currency.",
+          "status": "matches"
+        }
+      },
+      {
+        "detail": "chg-2 is ranked first (score 625/1000): it touched currency 36 s before that service broke.",
+        "status": "supported",
+        "text": "The most likely cause is chg-2.",
+        "wording": {
+          "detail": "The sentence names chg-2.",
+          "status": "matches"
+        }
+      },
+      {
+        "detail": "currency error rate after the incident: claimed 41.9%, bundle says 41.9% over 1000 requests (tolerance 2.0%).",
+        "status": "supported",
+        "text": "currency error rate rose from 1.2% to 41.9%.",
+        "wording": {
+          "detail": "The sentence names currency and its percentage agrees with the check.",
+          "status": "matches"
+        }
+      },
+      {
+        "detail": "currency error rate before the incident: claimed 1.2%, bundle says 1.2% over 1400 requests (tolerance 2.0%).",
+        "status": "supported",
+        "text": "currency was healthy before: about 1.2% errors.",
+        "wording": {
+          "detail": "The sentence names currency and its percentage agrees with the check.",
+          "status": "matches"
+        }
+      },
+      {
+        "detail": "currency started failing in the bucket beginning at unix 1700000700; claimed 1700000700 (tolerance 10 s).",
+        "status": "supported",
+        "text": "currency started failing around 22:25:00 UTC.",
+        "wording": {
+          "detail": "The sentence names currency and its time agrees with the check.",
+          "status": "matches"
+        }
+      }
+    ],
+    "tampered": [
+      {
+        "detail": "Autopsy points to currency, not gateway (it is anomalous, but one of its callees broke too).",
+        "status": "contradicted",
+        "text": "The gateway is the root cause.",
+        "wording": {
+          "detail": "The sentence names gateway.",
+          "status": "matches"
+        }
+      },
+      {
+        "detail": "chg-2 is ranked first (score 625/1000), not chg-0: it is not a suspect (wrong service, after the onset, or excluded).",
+        "status": "contradicted",
+        "text": "chg-0 made it fail: chg-0 was deployed just before.",
+        "wording": {
+          "detail": "The sentence names chg-0.",
+          "status": "matches"
+        }
+      },
+      {
+        "detail": "currency error rate after the incident: claimed 80.0%, bundle says 41.9% over 1000 requests (tolerance 2.0%).",
+        "status": "contradicted",
+        "text": "currency failed on 80.0% of requests after the incident began.",
+        "wording": {
+          "detail": "The sentence names currency and its percentage agrees with the check.",
+          "status": "matches"
+        }
+      },
+      {
+        "detail": "currency started failing in the bucket beginning at unix 1700000700; claimed 1700000700 (tolerance 10 s).",
+        "status": "supported",
+        "text": "currency started failing around 22:25:00 UTC.",
+        "wording": {
+          "detail": "The sentence names currency and its time agrees with the check.",
+          "status": "matches"
+        }
+      }
+    ],
+    "wording-lie": [
+      {
+        "detail": "currency is the root-cause service: it broke and none of its callees did.",
+        "status": "supported",
+        "text": "The gateway is where it all began.",
+        "wording": {
+          "detail": "The sentence does not name currency, but this claim is about currency.",
+          "status": "mismatch"
+        }
+      },
+      {
+        "detail": "chg-2 is ranked first (score 625/1000): it touched currency 36 s before that service broke.",
+        "status": "supported",
+        "text": "chg-0 is the most likely cause.",
+        "wording": {
+          "detail": "The sentence names chg-0 but this claim checks chg-2.",
+          "status": "mismatch"
+        }
+      },
+      {
+        "detail": "currency error rate after the incident: claimed 41.9%, bundle says 41.9% over 1000 requests (tolerance 2.0%).",
+        "status": "supported",
+        "text": "currency failed on 81.9% of requests.",
+        "wording": {
+          "detail": "The sentence says 81.9% but this claim checks 41.9% (tolerance 2.0%).",
+          "status": "mismatch"
+        }
+      },
+      {
+        "detail": "currency error rate before the incident: claimed 1.2%, bundle says 1.2% over 1400 requests (tolerance 2.0%).",
+        "status": "supported",
+        "text": "currency already had 26.2% errors before.",
+        "wording": {
+          "detail": "The sentence says 26.2% but this claim checks 1.2% (tolerance 2.0%).",
+          "status": "mismatch"
+        }
+      },
+      {
+        "detail": "currency started failing in the bucket beginning at unix 1700000700; claimed 1700000700 (tolerance 10 s).",
+        "status": "supported",
+        "text": "currency started failing around 22:41:40 UTC.",
+        "wording": {
+          "detail": "The sentence says 22:41:40 but this claim checks 22:25:00 UTC (tolerance 10 s).",
+          "status": "mismatch"
+        }
+      }
+    ]
+  }
+}

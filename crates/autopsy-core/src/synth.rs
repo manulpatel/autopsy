@@ -566,6 +566,46 @@ mod tests {
 
     // ----- the random number generator -----
 
+    /// The two sample files shipped with the viewer were made by this generator.
+    /// If its output for those settings ever changes, spec 07 broke the
+    /// promise that single-culprit incidents stay exactly as they were.
+    /// (The settings are the recipe: shop = seed 11 with defaults; big = seed 5,
+    /// 11 services, 120 buckets, fault at bucket 70, 100 requests.)
+    #[test]
+    fn the_generator_still_reproduces_the_shipped_samples() {
+        let shop = SynthConfig {
+            seed: 11,
+            ..SynthConfig::default()
+        };
+        let big = SynthConfig {
+            seed: 5,
+            services: 11,
+            buckets: 120,
+            fault_bucket: 70,
+            requests_per_bucket: 100,
+        };
+        let shipped: [(&str, &[u8], SynthConfig); 2] = [
+            (
+                "shop-outage",
+                include_bytes!("../../../web/public/samples/shop-outage.autopsy"),
+                shop,
+            ),
+            (
+                "big-outage",
+                include_bytes!("../../../web/public/samples/big-outage.autopsy"),
+                big,
+            ),
+        ];
+        for (name, bytes, cfg) in shipped {
+            let on_disk = crate::codec::decode(bytes).expect("the shipped sample decodes");
+            let regenerated = generate(&cfg).expect("valid config").bundle;
+            assert_eq!(
+                regenerated, on_disk,
+                "{name} no longer regenerates identically"
+            );
+        }
+    }
+
     #[test]
     fn splitmix64_matches_the_published_sequence_for_seed_zero() {
         // Reference values from the SplitMix64 specification (seed 0).
