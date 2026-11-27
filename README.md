@@ -37,6 +37,9 @@ cargo run -p autopsy-recorder -- analyze web/public/samples/shop-outage.autopsy 
 # Make a new fake incident (known cause) and a sample postmortem
 cargo run -p autopsy-core --features synth --example synth -- --seed 7 \
     --out my.autopsy --postmortem my.pm.json [--tampered | --wording-lie]
+# Incidents with several culprits (answer key printed): two-sites, stepwise, shared-change
+cargo run -p autopsy-core --features synth --example synth -- --seed 4 --services 10 \
+    --buckets 100 --fault-bucket 40 --scenario two-sites --out two.autopsy [--noise 130]
 
 # The browser viewer (needs the wasm-bindgen CLI; the script prints which version)
 ./scripts/build-wasm.sh

@@ -144,6 +144,15 @@ The generator describes a fault as a list of `FaultStep { root, from_bucket, mag
 - `RevertedFull` and `RevertedPartial` are built in task 10.6, not here.
 **New Rust concepts.** `#[derive(Default)]` on an `enum` with `#[default]` on one variant (so `Scenario::default()` is `Single`); a *plan* value (a `Vec` of small structs) instead of `if scenario == ...` scattered through the loop; two independent `SplitMix64` streams.
 
+## Baseline: what today's engine says about the new scenarios (measured 2026-11-27)
+Recipe: `synth --seed 4 --services 10 --buckets 100 --fault-bucket 40 --scenario <name>`, then `autopsy-recorder analyze`. These are the gaps tasks 10.3 and 10.4 must close.
+| Scenario | Truth | Today's engine | Gap |
+|---|---|---|---|
+| `two-sites` | currency breaks at bucket 40 (+400), shipping at bucket 60 (+400), a true change each | Both are root candidates and both true changes are ranked (#1 and #2). But shipping's "after" error rate is **27.0%**, not about 40%, because every service is split at the earlier onset | Dilution (10.3: split at each site's own onset). The ranking is a single mixed list (10.3: per-site suspects) |
+| `stepwise` | currency +250 at bucket 40, +150 at bucket 55, a true change each | One root, one suspect (the first change). The second stage's change is listed as **AfterOnset**, "not a suspect" | The second step is invisible (10.4: steps and attribution) |
+| `shared-change` | currency and shipping both break at bucket 40 because of one change touching both | Both roots found; the change is ranked once, **"on currency" only**; shipping is never mentioned in its row | `explains` / `touches` (10.3) |
+A single-culprit incident already works, and the golden test keeps it that way.
+
 ## Compatibility proof
 - Before any engine change, save `analyze --json` output and the claim results of the shipped postmortems for both sample bundles as golden files under `crates/autopsy-core/tests/golden/`.
 - After the change, a test removes the new keys (`sites`, and `touches` / `explains` in each ranking entry) from the new report and requires equality with the golden. The same test requires identical verdict and detail for every existing sample claim.

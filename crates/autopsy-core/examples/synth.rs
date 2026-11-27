@@ -9,16 +9,18 @@
 use std::error::Error;
 
 use autopsy_core::claims::{Check, Claim, Phase, Postmortem};
-use autopsy_core::synth::{generate, SynthConfig, SynthIncident};
+use autopsy_core::synth::{generate, Scenario, SynthConfig, SynthIncident};
 use autopsy_core::{analyze, ChangeId, ServiceId};
 
 const USAGE: &str = "usage: synth [--seed N] [--services 3..12] [--buckets 30..360]\n\
                      \x20            [--fault-bucket N] [--requests 20..2000]\n\
+                     \x20            [--scenario single|two-sites|stepwise|shared-change] [--noise 0..1000]\n\
                      \x20            [--out FILE] [--json]\n\
                      \x20            [--postmortem FILE [--tampered | --wording-lie]]\n\
                      --postmortem writes a TEMPLATED sample postmortem (not AI-written):\n\
                      all claims true; or with --tampered, some checks deliberately false;\n\
-                     or with --wording-lie, every check right but every sentence wrong.";
+                     or with --wording-lie, every check right but every sentence wrong.\n\
+                     The postmortem describes the FIRST site only.";
 
 /// Which sample postmortem to write.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -190,6 +192,16 @@ fn sample_postmortem(incident: &SynthIncident, mode: Mode) -> Result<Postmortem,
     })
 }
 
+fn parse_scenario(name: &str) -> Result<Scenario, String> {
+    match name {
+        "single" => Ok(Scenario::Single),
+        "two-sites" => Ok(Scenario::TwoSites),
+        "stepwise" => Ok(Scenario::Stepwise),
+        "shared-change" => Ok(Scenario::SharedChange),
+        other => Err(format!("unknown scenario: {other}\n{USAGE}")),
+    }
+}
+
 /// The value after a flag, or an error message naming the flag.
 fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, String> {
     args.next().ok_or_else(|| format!("{flag} needs a value"))
@@ -210,6 +222,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             "--buckets" => cfg.buckets = value(&mut args, "--buckets")?.parse()?,
             "--fault-bucket" => cfg.fault_bucket = value(&mut args, "--fault-bucket")?.parse()?,
             "--requests" => cfg.requests_per_bucket = value(&mut args, "--requests")?.parse()?,
+            "--scenario" => cfg.scenario = parse_scenario(&value(&mut args, "--scenario")?)?,
+            "--noise" => cfg.noise_pm = value(&mut args, "--noise")?.parse()?,
             "--out" => out = value(&mut args, "--out")?,
             "--json" => print_json = true,
             "--postmortem" => postmortem_path = Some(value(&mut args, "--postmortem")?),
@@ -254,6 +268,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("root service:    {}", truth.root_service.as_str());
     println!("true change:     {}", truth.change_id.as_str());
     println!("onset (unix s):  {}", truth.onset.secs());
+    for site in &truth.sites {
+        let steps: Vec<String> = site
+            .steps
+            .iter()
+            .map(|s| format!("+{} at {} by {}", s.rise_pm, s.at.secs(), s.change.as_str()))
+            .collect();
+        println!("site {:<14} {}", site.service.as_str(), steps.join(", "));
+    }
     println!(
         "entries:         {} series, {} edges, {} changes, {} exemplars",
         incident.bundle.series().len(),
