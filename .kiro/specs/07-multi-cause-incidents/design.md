@@ -133,6 +133,17 @@ The generator describes a fault as a list of `FaultStep { root, from_bucket, mag
 | `RevertedFull` / `RevertedPartial` | one root; a revert at `fault_bucket + 12` removes 100% / 60% of the effect | the cause, and a change with `reverts = cause` |
 `TwoSites` and `SharedChange` need two services that cannot reach each other; the generator picks the first such pair in index order and returns an error if the graph has none (small graphs can be a chain), so those scenarios need at least 5 services. The answer key lists every site, its true changes, its steps and, for reverts, the recovery.
 
+## Task 10.2 design note (written before the code, 2026-11-27)
+**How it works.** A fault becomes data: a *plan* is a list of `FaultStep { root, from_bucket, magnitude_pm }`. For every service and bucket the generator adds up the effect of every step that has started (each step spreads to the callers of its root, shrinking by 30% per hop, as today). `Single` is a plan with one step of 400, so the arithmetic is the original one. A scenario only decides the plan and the changes: `TwoSites` (two independent services, 20 buckets apart), `Stepwise` (+250 then +150 on one service, 15 buckets apart), `SharedChange` (two independent services in the same bucket, one change touching both). The answer key lists every site, its steps, and the change that caused each step.
+**What breaks if done naively.** Choosing the second culprit with the same random stream would shift every later draw, and the two shipped sample incidents would no longer regenerate (their test would fail). So the extra choices come from a second stream (`seed XOR a fixed salt`) and `Single` never touches it. The same care applies to noise: with `noise_pm = 0` no random number is drawn at all.
+**Decisions made while designing.**
+- *Independent* means neither service calls the other, directly or through others. Otherwise one fault would make the other service a victim and it would stop being a culprit.
+- Noise is **isolated blips**, not smooth wobble: with probability 15% a service-bucket gets `+noise_pm` of errors. Smooth noise raises the MAD and the engine adapts; blips are what the 3-in-a-row rule and the jump threshold exist for, so that is what a test of those thresholds needs.
+- The near-miss decoy (2 to 10 s before the onset) may not sit on a broken service in the new scenarios, and a far decoy may not land within 120 s before any step of a service it touches. Otherwise a decoy could outrank a true change and the answer key would be ambiguous.
+- Magnitudes are `u64` for now; a negative step (a revert) arrives with task 10.6.
+- `RevertedFull` and `RevertedPartial` are built in task 10.6, not here.
+**New Rust concepts.** `#[derive(Default)]` on an `enum` with `#[default]` on one variant (so `Scenario::default()` is `Single`); a *plan* value (a `Vec` of small structs) instead of `if scenario == ...` scattered through the loop; two independent `SplitMix64` streams.
+
 ## Compatibility proof
 - Before any engine change, save `analyze --json` output and the claim results of the shipped postmortems for both sample bundles as golden files under `crates/autopsy-core/tests/golden/`.
 - After the change, a test removes the new keys (`sites`, and `touches` / `explains` in each ranking entry) from the new report and requires equality with the golden. The same test requires identical verdict and detail for every existing sample claim.

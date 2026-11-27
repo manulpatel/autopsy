@@ -652,6 +652,7 @@ mod tests {
                 buckets,
                 fault_bucket: fault,
                 requests_per_bucket: requests,
+                ..SynthConfig::default()
             }
         }
 
