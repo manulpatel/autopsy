@@ -44,13 +44,17 @@ const SCENARIO_SALT: u64 = 0x5CE4_A21D_0BAD_F00D;
 /// With noise on, this share (per mille) of service-buckets gets one blip.
 const BLIP_CHANCE_PM: u64 = 150;
 /// The error rise of one full fault at its root service, per mille (40%).
-const FULL_FAULT_PM: u64 = 400;
+const FULL_FAULT_PM: i64 = 400;
 /// `Stepwise`: the two stages, and the gap between them in buckets.
-const FIRST_STEP_PM: u64 = 250;
-const SECOND_STEP_PM: u64 = 150;
+const FIRST_STEP_PM: i64 = 250;
+const SECOND_STEP_PM: i64 = 150;
 const STEP_GAP_BUCKETS: u16 = 15;
 /// `TwoSites`: the second service breaks this many buckets after the first.
 const TWO_SITES_GAP_BUCKETS: u16 = 20;
+/// `Reverted*`: the revert takes effect this many buckets after the fault starts.
+const REVERT_GAP_BUCKETS: u16 = 25;
+/// `RevertedPartial`: the revert removes 240 of the 400 per mille (60%).
+const PARTIAL_REVERT_PM: i64 = 240;
 const NO_INDEPENDENT_PAIR: &str =
     "this call graph has no two independent services; try another seed or more services";
 
@@ -151,6 +155,22 @@ pub enum Scenario {
     /// Two independent services break in the same bucket because of ONE change
     /// that touches both.
     SharedChange,
+    /// One service breaks, then a revert takes the whole fault away again.
+    RevertedFull,
+    /// One service breaks, then a revert takes away 60% of the fault.
+    RevertedPartial,
+}
+
+impl Scenario {
+    /// Every scenario, for tests and for the command-line tool.
+    pub const ALL: [Scenario; 6] = [
+        Scenario::Single,
+        Scenario::TwoSites,
+        Scenario::Stepwise,
+        Scenario::SharedChange,
+        Scenario::RevertedFull,
+        Scenario::RevertedPartial,
+    ];
 }
 
 impl Default for SynthConfig {
@@ -188,6 +208,9 @@ pub struct TruthSite {
     pub onset: BucketTs,
     /// In time order. A lasting jump in the error rate each.
     pub steps: Vec<TruthStep>,
+    /// If a later step undoes part of the fault: how much of it, per mille
+    /// (1000 = all of it). `None` when nothing was undone.
+    pub recovery_pm: Option<u64>,
 }
 
 /// A lasting jump in a site's error rate, and the change that caused it.
@@ -195,8 +218,9 @@ pub struct TruthSite {
 pub struct TruthStep {
     /// First bucket of the step.
     pub at: BucketTs,
-    /// Error rise at the broken service itself, per mille, before the cap at 1000.
-    pub rise_pm: u64,
+    /// Error change at the broken service itself, per mille, before the cap at
+    /// 1000. Negative for a step that undoes (part of) the fault.
+    pub rise_pm: i64,
     /// The change that caused this step. `SharedChange` gives both sites the same one.
     pub change: ChangeId,
 }
@@ -245,6 +269,8 @@ struct Draft {
     kind: ChangeKind,
     text: String,
     role: Role,
+    /// If set: this change undoes the true change of that fault-plan entry.
+    reverts_step: Option<usize>,
 }
 
 /// One step of a fault: from `from_bucket` on, service `root` fails
@@ -252,7 +278,8 @@ struct Draft {
 struct FaultStep {
     root: usize,
     from_bucket: u16,
-    magnitude_pm: u64,
+    /// Negative undoes (part of) an earlier step of the same service.
+    magnitude_pm: i64,
 }
 
 /// Build one incident.
@@ -276,7 +303,7 @@ pub fn generate(cfg: &SynthConfig) -> Result<SynthIncident, SynthError> {
     let root = 1 + rng.below_usize(n - 1);
     let plan = plan_faults(cfg, &graph, n, root, &mut scenario_rng)?;
     // How strongly each fault step hits each service (see `fault_effects`).
-    let step_effects: Vec<Vec<u64>> = plan
+    let step_effects: Vec<Vec<i64>> = plan
         .iter()
         .map(|step| fault_effects(&graph, n, step.root, step.magnitude_pm))
         .collect();
@@ -293,7 +320,7 @@ pub fn generate(cfg: &SynthConfig) -> Result<SynthIncident, SynthError> {
         let mut error_pm: Vec<u64> = Vec::with_capacity(n);
         let mut latency_pct: Vec<u64> = Vec::with_capacity(n);
         for (i, base) in base_error_pm.iter().enumerate() {
-            let extra: u64 = plan
+            let extra: i64 = plan
                 .iter()
                 .zip(&step_effects)
                 .filter(|(step, _)| b >= step.from_bucket)
@@ -301,12 +328,13 @@ pub fn generate(cfg: &SynthConfig) -> Result<SynthIncident, SynthError> {
                 .sum();
             // `&&` stops at the first false: with noise off, nothing is drawn.
             let blip = if cfg.noise_pm > 0 && rng.chance_per_mille(BLIP_CHANCE_PM) {
-                cfg.noise_pm
+                i64::try_from(cfg.noise_pm).unwrap_or(0)
             } else {
                 0
             };
-            error_pm.push((base + extra + blip).min(1000));
-            latency_pct.push(100 + extra / 2);
+            let rate = (i64::try_from(*base).unwrap_or(0) + extra + blip).clamp(0, 1000);
+            error_pm.push(u64::try_from(rate).unwrap_or(0));
+            latency_pct.push(100 + u64::try_from(extra.max(0)).unwrap_or(0) / 2);
         }
 
         let mut calls_into = vec![0_u64; n];
@@ -418,7 +446,7 @@ fn plan_faults(
     extra: &mut SplitMix64,
 ) -> Result<Vec<FaultStep>, SynthError> {
     let first = cfg.fault_bucket;
-    let step = |root: usize, from_bucket: u16, magnitude_pm: u64| FaultStep {
+    let step = |root: usize, from_bucket: u16, magnitude_pm: i64| FaultStep {
         root,
         from_bucket,
         magnitude_pm,
@@ -428,6 +456,14 @@ fn plan_faults(
         Scenario::Stepwise => Ok(vec![
             step(root, first, FIRST_STEP_PM),
             step(root, first + STEP_GAP_BUCKETS, SECOND_STEP_PM),
+        ]),
+        Scenario::RevertedFull => Ok(vec![
+            step(root, first, FULL_FAULT_PM),
+            step(root, first + REVERT_GAP_BUCKETS, -FULL_FAULT_PM),
+        ]),
+        Scenario::RevertedPartial => Ok(vec![
+            step(root, first, FULL_FAULT_PM),
+            step(root, first + REVERT_GAP_BUCKETS, -PARTIAL_REVERT_PM),
         ]),
         Scenario::TwoSites | Scenario::SharedChange => {
             let (a, b) = independent_pair(graph, n, root, extra)
@@ -510,11 +546,30 @@ fn truth_sites(plan: &[FaultStep], true_ids: &[ChangeId]) -> Vec<TruthSite> {
                     service: ServiceId::new(NAMES[step.root]),
                     onset: at,
                     steps: vec![truth_step],
+                    recovery_pm: None,
                 },
             )),
         }
     }
     let mut sites: Vec<TruthSite> = grouped.into_iter().map(|(_, site)| site).collect();
+    for site in &mut sites {
+        // How much of the fault later steps took away.
+        let up: i64 = site
+            .steps
+            .iter()
+            .map(|s| s.rise_pm)
+            .filter(|r| *r > 0)
+            .sum();
+        let down: i64 = site
+            .steps
+            .iter()
+            .map(|s| -s.rise_pm)
+            .filter(|r| *r > 0)
+            .sum();
+        if up > 0 && down > 0 {
+            site.recovery_pm = u64::try_from((down * 1000 / up).min(1000)).ok();
+        }
+    }
     sites.sort_by(|a, b| (a.onset, &a.service).cmp(&(b.onset, &b.service)));
     sites
 }
@@ -549,6 +604,7 @@ fn check_config(cfg: &SynthConfig) -> Result<(), SynthError> {
         Scenario::Single | Scenario::SharedChange => 0,
         Scenario::Stepwise => STEP_GAP_BUCKETS,
         Scenario::TwoSites => TWO_SITES_GAP_BUCKETS,
+        Scenario::RevertedFull | Scenario::RevertedPartial => REVERT_GAP_BUCKETS,
     };
     if u32::from(cfg.fault_bucket) + u32::from(last_step_offset) + 10 > u32::from(cfg.buckets) {
         return Err(SynthError::InvalidConfig(
@@ -590,7 +646,7 @@ fn build_graph(rng: &mut SplitMix64, n: usize) -> Vec<GraphEdge> {
 /// The root gets `magnitude_pm` (400 is 40%). A service `d` hops above the root
 /// gets `magnitude_pm` * 0.7^d. Services that cannot reach the root are
 /// untouched (0).
-fn fault_effects(graph: &[GraphEdge], n: usize, root: usize, magnitude_pm: u64) -> Vec<u64> {
+fn fault_effects(graph: &[GraphEdge], n: usize, root: usize, magnitude_pm: i64) -> Vec<i64> {
     // hops[i] = fewest edges from service i down to the root.
     let mut hops: Vec<Option<u32>> = vec![None; n];
     hops[root] = Some(0);
@@ -722,6 +778,7 @@ fn build_changes(
         kind: ChangeKind::Deploy,
         text: format!("deploy {}", NAMES[near_service]),
         role: Role::Near,
+        reverts_step: None,
     });
 
     // Far decoys: one or two, at least two minutes from the onset. They may
@@ -745,6 +802,7 @@ fn build_changes(
             kind,
             text,
             role: Role::Far,
+            reverts_step: None,
         });
     }
 
@@ -759,6 +817,7 @@ fn build_changes(
             kind: ChangeKind::FeatureFlag,
             text: format!("{}-fault: off -> on", NAMES[root]),
             role: Role::True(vec![0]),
+            reverts_step: None,
         },
     );
 
@@ -768,7 +827,7 @@ fn build_changes(
 
     // The true change of each plan entry. The `0` fallback cannot happen: every
     // entry has a true draft (a test checks the answer key against the bundle).
-    let true_ids = (0..plan.len())
+    let true_ids: Vec<ChangeId> = (0..plan.len())
         .map(|k| {
             let position = drafts
                 .iter()
@@ -790,7 +849,7 @@ fn build_changes(
                 .collect(),
             kind: draft.kind,
             description: draft.text,
-            reverts: None,
+            reverts: draft.reverts_step.and_then(|k| true_ids.get(k).cloned()),
         })
         .collect();
 
@@ -846,6 +905,7 @@ fn add_scenario_changes(
                 kind: ChangeKind::FeatureFlag,
                 text: format!("{}-fault: stage 2", NAMES[step.root]),
                 role: Role::True(vec![1]),
+                reverts_step: None,
             };
             insert_anywhere(drafts, extra, draft);
         }
@@ -865,6 +925,7 @@ fn add_scenario_changes(
                     kind: ChangeKind::Deploy,
                     text: format!("deploy {}", NAMES[service]),
                     role: Role::Near,
+                    reverts_step: None,
                 };
                 insert_anywhere(drafts, extra, draft);
             }
@@ -875,6 +936,22 @@ fn add_scenario_changes(
                 kind: ChangeKind::FeatureFlag,
                 text: format!("{}-fault: off -> on", NAMES[step.root]),
                 role: Role::True(vec![1]),
+                reverts_step: None,
+            };
+            insert_anywhere(drafts, extra, draft);
+        }
+        Scenario::RevertedFull | Scenario::RevertedPartial => {
+            // The revert: a change that turns the fault off again, 15 to 45
+            // seconds before the recovery shows in the numbers.
+            let step = &plan[1];
+            let lead = truth_lead(extra);
+            let draft = Draft {
+                at: onset_secs(step) - lead,
+                services: vec![step.root],
+                kind: ChangeKind::FeatureFlag,
+                text: format!("{}-fault: on -> off", NAMES[step.root]),
+                role: Role::True(vec![1]),
+                reverts_step: Some(0),
             };
             insert_anywhere(drafts, extra, draft);
         }
