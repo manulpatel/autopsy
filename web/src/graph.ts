@@ -1,6 +1,6 @@
 // Pure helpers for drawing the service graph and the timeline.
 // No React and no WebAssembly in here, so they are easy to unit-test.
-import type { BundleJson } from './types';
+import type { BundleJson, FaultSite, Report, RevertEvidence } from './types';
 
 export interface NodePos {
   name: string;
@@ -131,4 +131,22 @@ export function clock(unixSecs: number): string {
 export function micros(us: number | null): string {
   if (us === null) return '-';
   return us >= 1000 ? `${(us / 1000).toFixed(1)} ms` : `${us} µs`;
+}
+
+/** "Recovered 99.7%": the revert evidence as a short sentence, or null if there is none to show. */
+export function revertText(e: RevertEvidence): string | null {
+  if (e.status === 'no_revert') return null;
+  const by = e.reverted_by ?? 'a later change';
+  if (e.status === 'no_data') return `Undone by ${by}, but there is too little data around it to tell.`;
+  const from = percent(e.before_per_mille);
+  const to = percent(e.after_per_mille);
+  const share = e.recovery_per_mille === null ? '' : ` (${percent(e.recovery_per_mille)} of the fault went away)`;
+  const verdict =
+    e.status === 'confirmed' ? 'recovered' : e.status === 'partial' ? 'partly recovered' : 'did not recover';
+  return `Undone by ${by}: error rate ${from} → ${to}, ${verdict}${share}. This can be a coincidence.`;
+}
+
+/** The sites in the order the viewer groups them, only when there are at least two. */
+export function groupedSites(report: Report): FaultSite[] | null {
+  return report.sites.length >= 2 ? report.sites : null;
 }

@@ -8,5 +8,10 @@
     "postmortems": [
       { "label": "Postmortem with true claims", "file": "big-outage.honest.json" },
       { "label": "Postmortem with false claims", "file": "big-outage.tampered.json" },
-      { "label": "Right checks, wrong sentences", "file": "big-outage.wording-lie.json" } ] }
+      { "label": "Right checks, wrong sentences", "file": "big-outage.wording-lie.json" } ] },
+  { "name": "Complex outage (10 services, two culprits)", "bundle": "complex-outage.autopsy",
+    "postmortems": [
+      { "label": "Postmortem with true claims", "file": "complex-outage.honest.json" },
+      { "label": "Postmortem with false claims", "file": "complex-outage.tampered.json" },
+      { "label": "Right checks, wrong sentences", "file": "complex-outage.wording-lie.json" } ] }
 ]

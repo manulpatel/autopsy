@@ -55,6 +55,10 @@ const TWO_SITES_GAP_BUCKETS: u16 = 20;
 const REVERT_GAP_BUCKETS: u16 = 25;
 /// `RevertedPartial`: the revert removes 240 of the 400 per mille (60%).
 const PARTIAL_REVERT_PM: i64 = 240;
+/// `Complex`: the second service breaks this many buckets after the first
+/// service's first step, and its revert lands this many buckets after that.
+const COMPLEX_SECOND_GAP_BUCKETS: u16 = 10;
+const COMPLEX_REVERT_GAP_BUCKETS: u16 = 25;
 const NO_INDEPENDENT_PAIR: &str =
     "this call graph has no two independent services; try another seed or more services";
 
@@ -159,17 +163,22 @@ pub enum Scenario {
     RevertedFull,
     /// One service breaks, then a revert takes away 60% of the fault.
     RevertedPartial,
+    /// The showcase: one service breaks in two stages, a second one breaks on
+    /// its own because of a change that also touches a healthy service, and
+    /// that second fault is later reverted in full.
+    Complex,
 }
 
 impl Scenario {
     /// Every scenario, for tests and for the command-line tool.
-    pub const ALL: [Scenario; 6] = [
+    pub const ALL: [Scenario; 7] = [
         Scenario::Single,
         Scenario::TwoSites,
         Scenario::Stepwise,
         Scenario::SharedChange,
         Scenario::RevertedFull,
         Scenario::RevertedPartial,
+        Scenario::Complex,
     ];
 }
 
@@ -408,6 +417,7 @@ pub fn generate(cfg: &SynthConfig) -> Result<SynthIncident, SynthError> {
     let (changes, true_ids) = build_changes(
         &mut rng,
         &mut scenario_rng,
+        &graph,
         n,
         &plan,
         cfg.scenario,
@@ -465,6 +475,17 @@ fn plan_faults(
             step(root, first, FULL_FAULT_PM),
             step(root, first + REVERT_GAP_BUCKETS, -PARTIAL_REVERT_PM),
         ]),
+        Scenario::Complex => {
+            let (a, b) = independent_pair(graph, n, root, extra)
+                .ok_or(SynthError::InvalidConfig(NO_INDEPENDENT_PAIR))?;
+            let second = first + COMPLEX_SECOND_GAP_BUCKETS;
+            Ok(vec![
+                step(a, first, FIRST_STEP_PM),
+                step(a, first + STEP_GAP_BUCKETS, SECOND_STEP_PM),
+                step(b, second, FULL_FAULT_PM),
+                step(b, second + COMPLEX_REVERT_GAP_BUCKETS, -FULL_FAULT_PM),
+            ])
+        }
         Scenario::TwoSites | Scenario::SharedChange => {
             let (a, b) = independent_pair(graph, n, root, extra)
                 .ok_or(SynthError::InvalidConfig(NO_INDEPENDENT_PAIR))?;
@@ -605,6 +626,7 @@ fn check_config(cfg: &SynthConfig) -> Result<(), SynthError> {
         Scenario::Stepwise => STEP_GAP_BUCKETS,
         Scenario::TwoSites => TWO_SITES_GAP_BUCKETS,
         Scenario::RevertedFull | Scenario::RevertedPartial => REVERT_GAP_BUCKETS,
+        Scenario::Complex => COMPLEX_SECOND_GAP_BUCKETS + COMPLEX_REVERT_GAP_BUCKETS,
     };
     if u32::from(cfg.fault_bucket) + u32::from(last_step_offset) + 10 > u32::from(cfg.buckets) {
         return Err(SynthError::InvalidConfig(
@@ -758,6 +780,7 @@ fn insert_anywhere(drafts: &mut Vec<Draft>, rng: &mut SplitMix64, draft: Draft) 
 fn build_changes(
     rng: &mut SplitMix64,
     extra: &mut SplitMix64,
+    graph: &[GraphEdge],
     n: usize,
     plan: &[FaultStep],
     scenario: Scenario,
@@ -822,7 +845,7 @@ fn build_changes(
     );
 
     if scenario != Scenario::Single {
-        add_scenario_changes(&mut drafts, extra, n, plan, scenario);
+        add_scenario_changes(&mut drafts, extra, graph, n, plan, scenario);
     }
 
     // The true change of each plan entry. The `0` fallback cannot happen: every
@@ -862,6 +885,7 @@ fn build_changes(
 fn add_scenario_changes(
     drafts: &mut Vec<Draft>,
     extra: &mut SplitMix64,
+    graph: &[GraphEdge],
     n: usize,
     plan: &[FaultStep],
     scenario: Scenario,
@@ -954,6 +978,85 @@ fn add_scenario_changes(
                 reverts_step: Some(0),
             };
             insert_anywhere(drafts, extra, draft);
+        }
+        Scenario::Complex => {
+            // plan: 0 and 1 are the two stages of site A (entry 0 already has
+            // its change), 2 and 3 are the start and the revert of site B.
+            let (a, b) = (plan[0].root, plan[2].root);
+            let lead = truth_lead(extra);
+            insert_anywhere(
+                drafts,
+                extra,
+                Draft {
+                    at: onset_secs(&plan[1]) - lead,
+                    services: vec![a],
+                    kind: ChangeKind::FeatureFlag,
+                    text: format!("{}-fault: stage 2", NAMES[a]),
+                    role: Role::True(vec![1]),
+                    reverts_step: None,
+                },
+            );
+            // A near-miss decoy for site B, on a service that stays healthy.
+            if !quiet.is_empty() {
+                let service = quiet[extra.below_usize(quiet.len())];
+                let lead = decoy_lead(extra);
+                insert_anywhere(
+                    drafts,
+                    extra,
+                    Draft {
+                        at: onset_secs(&plan[2]) - lead,
+                        services: vec![service],
+                        kind: ChangeKind::Deploy,
+                        text: format!("deploy {}", NAMES[service]),
+                        role: Role::Near,
+                        reverts_step: None,
+                    },
+                );
+            }
+            // B's cause is a deploy that also touches a healthy service that
+            // has nothing to do with A or B. That service must not be blamed.
+            let bystanders: Vec<usize> = quiet
+                .iter()
+                .copied()
+                .filter(|&q| {
+                    q != 0
+                        && ![a, b]
+                            .iter()
+                            .any(|&r| reaches(graph, n, q, r) || reaches(graph, n, r, q))
+                })
+                .collect();
+            let mut services = vec![b];
+            if !bystanders.is_empty() {
+                services.push(bystanders[extra.below_usize(bystanders.len())]);
+            }
+            let lead = truth_lead(extra);
+            let text = format!("deploy {}", names_of(&services));
+            insert_anywhere(
+                drafts,
+                extra,
+                Draft {
+                    at: onset_secs(&plan[2]) - lead,
+                    services,
+                    kind: ChangeKind::Deploy,
+                    text,
+                    role: Role::True(vec![2]),
+                    reverts_step: None,
+                },
+            );
+            // The revert of that deploy.
+            let lead = truth_lead(extra);
+            insert_anywhere(
+                drafts,
+                extra,
+                Draft {
+                    at: onset_secs(&plan[3]) - lead,
+                    services: vec![b],
+                    kind: ChangeKind::Deploy,
+                    text: format!("rollback {}", NAMES[b]),
+                    role: Role::True(vec![3]),
+                    reverts_step: Some(2),
+                },
+            );
         }
         Scenario::SharedChange => {
             // The one true change now touches both broken services.

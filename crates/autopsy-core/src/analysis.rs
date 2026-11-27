@@ -1494,6 +1494,32 @@ mod tests {
         }
 
         #[test]
+        fn the_complex_incident_is_read_correctly_site_by_site() {
+            for seed in 0..40 {
+                let inc = scenario_incident(seed, Scenario::Complex);
+                let report = analyze(&inc.bundle, &[]);
+                assert_eq!(report.sites.len(), 2, "seed {seed}");
+                for (site, key) in report.sites.iter().zip(&inc.truth.sites) {
+                    assert_eq!(site.service, key.service, "seed {seed}");
+                    // Each site's best suspect is the change that started it,
+                    // even when that change also touches a healthy service.
+                    let top = site.suspects.first().map(|s| &s.change);
+                    assert_eq!(top, Some(&key.steps[0].change), "seed {seed}");
+                    assert_eq!(site.steps.len(), 2, "seed {seed}: {:?}", site.steps);
+                }
+                // The healthy service the deploy also touched is no fault site.
+                let healthy: Vec<&ServiceId> = report.sites.iter().map(|s| &s.service).collect();
+                assert_eq!(healthy.len(), 2, "seed {seed}");
+                // The second site's cause was rolled back and the service recovered.
+                let undone = report.sites[1].suspects.first().map(|s| &s.evidence);
+                assert_eq!(
+                    undone.map(|e| e.status),
+                    Some(RevertStatus::Confirmed),
+                    "seed {seed}"
+                );
+            }
+        }
+        #[test]
         fn a_ruled_out_change_no_longer_explains_a_step() {
             let inc = scenario_incident(2, Scenario::Stepwise);
             let first = inc.truth.sites[0].steps[0].change.clone();

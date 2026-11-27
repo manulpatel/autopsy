@@ -140,3 +140,13 @@ textarea { width: 100%; background: #0b1016; color: var(--text); border: 1px sol
 details summary { cursor: pointer; color: var(--blue); }
 
 footer { color: var(--muted); font-size: 0.8rem; text-align: center; margin-top: 30px; }
+
+/* several fault sites */
+.site-group { margin-top: 14px; }
+.site-group h3 { margin: 0 0 4px; color: var(--text, inherit); }
+.revert { font-size: 0.85rem; margin-top: 4px; }
+.revert.confirmed { color: var(--green); }
+.revert.partial { color: var(--amber); }
+.revert.none { color: var(--red); }
+.revert.no_data { color: var(--muted); }
+.steps { padding-left: 18px; margin: 4px 0; font-size: 0.9rem; }

@@ -127,6 +127,23 @@ await waitFor(`document.querySelectorAll('.claim').length > 0`, 'claims');
 const tampered = await state();
 console.log('tampered:', JSON.stringify(tampered));
 
+// 5. The complex sample: two culprits, grouped suspects, revert evidence, steps.
+await send('Page.navigate', { url: BASE_URL });
+await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (again)');
+await evaluate(`(() => {
+  const all = [...document.querySelectorAll('button')].filter((x) => x.innerText.trim() === 'Postmortem with true claims');
+  all[all.length - 1].click();
+})()`);
+await waitFor(`document.querySelectorAll('.claim').length > 0`, 'complex claims');
+const complex = JSON.parse(await evaluate(`JSON.stringify({
+  groups: document.querySelectorAll('.site-group').length,
+  reverts: [...document.querySelectorAll('.revert')].map((r) => r.innerText),
+  tally: [...document.querySelectorAll('.tally .pill')].map((p) => p.innerText),
+  mismatches: document.querySelectorAll('.wording-mismatch').length,
+  headline: document.querySelector('.verdict')?.innerText ?? '',
+})`));
+console.log('complex:', JSON.stringify(complex));
+await shot('complex');
 console.log('console problems:', problems.length ? problems : 'none');
 const expect = (cond, what) => {
   if (!cond) { console.error('FAILED:', what); process.exitCode = 1; }
@@ -135,6 +152,9 @@ expect(lie.mismatches === 5 && lie.tally[0] === '5 supported', 'wording-lie: 5 s
 expect(fixed.mismatches === 0 && fixed.tally[0] === '5 supported', 'honest sentences clear every mismatch; verdicts unchanged');
 expect(one.mismatches === 1 && one.tally[0] === '5 supported', 'one broken sentence gives exactly one mismatch');
 expect(tampered.tally[1] === '3 contradicted' && tampered.mismatches === 0, 'tampered: 3 contradicted, no wording mismatches');
+expect(complex.groups === 2, 'complex: suspects are grouped in two sites');
+expect(complex.reverts.some((r) => r.includes('recovered')), 'complex: revert evidence is shown');
+expect(complex.tally[0] === '6 supported' && complex.mismatches === 0, 'complex: honest postmortem is 6 supported');
 expect(problems.length === 0, 'no console errors');
 ws.close();
 chrome.kill();

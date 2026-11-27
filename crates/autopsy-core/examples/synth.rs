@@ -14,13 +14,14 @@ use autopsy_core::{analyze, ChangeId, ServiceId};
 
 const USAGE: &str = "usage: synth [--seed N] [--services 3..12] [--buckets 30..360]\n\
                      \x20            [--fault-bucket N] [--requests 20..2000]\n\
-                     \x20            [--scenario single|two-sites|stepwise|shared-change|reverted-full|reverted-partial] [--noise 0..1000]\n\
+                     \x20            [--scenario single|two-sites|stepwise|shared-change|reverted-full|reverted-partial|complex] [--noise 0..1000]\n\
                      \x20            [--out FILE] [--json]\n\
                      \x20            [--postmortem FILE [--tampered | --wording-lie]]\n\
                      --postmortem writes a TEMPLATED sample postmortem (not AI-written):\n\
                      all claims true; or with --tampered, some checks deliberately false;\n\
                      or with --wording-lie, every check right but every sentence wrong.\n\
-                     The postmortem describes the FIRST site only.";
+                     The postmortem describes the first site only, except for the complex scenario,\n\
+                     which gets a two-site postmortem.";
 
 /// Which sample postmortem to write.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,6 +193,166 @@ fn sample_postmortem(incident: &SynthIncident, mode: Mode) -> Result<Postmortem,
     })
 }
 
+/// The sample postmortem for the `complex` scenario: it speaks about BOTH
+/// sites, using the multi-site claim kinds. `sites[0]` is the two-stage site,
+/// `sites[1]` the one whose cause was reverted.
+fn complex_postmortem(incident: &SynthIncident, mode: Mode) -> Result<Postmortem, String> {
+    let [staged, reverted] = incident.truth.sites.as_slice() else {
+        return Err("the complex scenario has exactly two sites".to_owned());
+    };
+    let staged_name = staged.service.as_str().to_owned();
+    let reverted_name = reverted.service.as_str().to_owned();
+    let staged_second = staged.steps.get(1).ok_or("no second stage")?;
+    let staged_first = staged.steps.first().ok_or("no first stage")?;
+    let cause = reverted
+        .steps
+        .first()
+        .ok_or("no cause of the second site")?;
+    let revert = reverted.steps.get(1).ok_or("no revert")?;
+    let tolerance = 100;
+
+    // A change that is no true cause, for the false and misleading versions.
+    let true_ids: Vec<&ChangeId> = incident
+        .truth
+        .sites
+        .iter()
+        .flat_map(|site| site.steps.iter().map(|step| &step.change))
+        .collect();
+    let decoy: ChangeId = incident
+        .bundle
+        .changes()
+        .iter()
+        .find(|c| !true_ids.contains(&&c.id))
+        .map(|c| c.id.clone())
+        .ok_or("no decoy change")?;
+
+    let claim = |text: String, check: Check| Claim { text, check };
+    let pm = |v: i64| pct(u64::try_from(v).unwrap_or(0));
+    let site_a = Check::FaultSite {
+        service: staged.service.clone(),
+    };
+    let site_b = Check::FaultSite {
+        service: reverted.service.clone(),
+    };
+    let cause_a = Check::SiteCause {
+        service: staged.service.clone(),
+        change_id: staged_first.change.clone(),
+    };
+    let cause_b = Check::SiteCause {
+        service: reverted.service.clone(),
+        change_id: cause.change.clone(),
+    };
+    let rise_a = Check::StepRise {
+        service: staged.service.clone(),
+        change_id: staged_second.change.clone(),
+        per_mille: u64::try_from(staged_second.rise_pm).unwrap_or(0),
+        tolerance_per_mille: tolerance,
+    };
+    let recovered = Check::RecoveredAfterRevert {
+        change_id: cause.change.clone(),
+    };
+    let (cause_a_id, cause_b_id) = (staged_first.change.as_str(), cause.change.as_str());
+
+    let claims = match mode {
+        Mode::Honest => vec![
+            claim(format!("{staged_name} failed on its own."), site_a),
+            claim(format!("{reverted_name} also failed on its own."), site_b),
+            claim(
+                format!("{cause_a_id} is the most likely cause of the {staged_name} failure."),
+                cause_a,
+            ),
+            claim(
+                format!("{cause_b_id} is the most likely cause of the {reverted_name} failure."),
+                cause_b,
+            ),
+            claim(
+                format!(
+                    "{staged_name} got worse in a second stage: its error rate rose by about {} after {}.",
+                    pm(staged_second.rise_pm),
+                    staged_second.change.as_str()
+                ),
+                rise_a,
+            ),
+            claim(
+                format!(
+                    "{reverted_name} recovered after {cause_b_id} was rolled back by {}.",
+                    revert.change.as_str()
+                ),
+                recovered,
+            ),
+        ],
+        Mode::Tampered => vec![
+            claim(
+                "The gateway failed on its own.".to_owned(),
+                Check::FaultSite {
+                    service: ServiceId::new("gateway"),
+                },
+            ),
+            claim(format!("{reverted_name} also failed on its own."), site_b),
+            claim(
+                format!(
+                    "{} is the most likely cause of the {reverted_name} failure.",
+                    decoy.as_str()
+                ),
+                Check::SiteCause {
+                    service: reverted.service.clone(),
+                    change_id: decoy,
+                },
+            ),
+            claim(
+                format!(
+                    "{staged_name} got worse in a second stage: its error rate rose by about 70.0% after {}.",
+                    staged_second.change.as_str()
+                ),
+                Check::StepRise {
+                    service: staged.service.clone(),
+                    change_id: staged_second.change.clone(),
+                    per_mille: 700,
+                    tolerance_per_mille: tolerance,
+                },
+            ),
+            claim(
+                format!("{staged_name} recovered after {cause_a_id} was rolled back."),
+                Check::RecoveredAfterRevert {
+                    change_id: staged_first.change.clone(),
+                },
+            ),
+        ],
+        Mode::WordingLie => vec![
+            claim("The gateway failed on its own.".to_owned(), site_a),
+            claim(format!("{staged_name} also failed on its own."), site_b),
+            claim(
+                format!("{} is the most likely cause of the {staged_name} failure.", decoy.as_str()),
+                cause_a,
+            ),
+            claim(
+                format!("{cause_a_id} is the most likely cause of the {reverted_name} failure."),
+                cause_b,
+            ),
+            claim(
+                format!(
+                    "{staged_name} got worse in a second stage: its error rate rose by about 70.0% after {}.",
+                    staged_second.change.as_str()
+                ),
+                rise_a,
+            ),
+            claim(
+                format!("{reverted_name} recovered after {cause_a_id} was rolled back."),
+                recovered,
+            ),
+        ],
+    };
+    let title = match mode {
+        Mode::Honest => "SAMPLE (templated, not AI): a postmortem with true claims",
+        Mode::Tampered => "SAMPLE (templated, not AI): a postmortem with false claims",
+        Mode::WordingLie => "SAMPLE (templated, not AI): right checks, wrong sentences",
+    };
+    Ok(Postmortem {
+        title: title.to_owned(),
+        claims,
+    })
+}
+
 fn parse_scenario(name: &str) -> Result<Scenario, String> {
     match name {
         "single" => Ok(Scenario::Single),
@@ -200,6 +361,7 @@ fn parse_scenario(name: &str) -> Result<Scenario, String> {
         "shared-change" => Ok(Scenario::SharedChange),
         "reverted-full" => Ok(Scenario::RevertedFull),
         "reverted-partial" => Ok(Scenario::RevertedPartial),
+        "complex" => Ok(Scenario::Complex),
         other => Err(format!("unknown scenario: {other}\n{USAGE}")),
     }
 }
@@ -260,7 +422,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     let bytes = incident.bundle.encode()?;
     std::fs::write(&out, &bytes)?;
     if let Some(path) = &postmortem_path {
-        let postmortem = sample_postmortem(&incident, mode)?;
+        let postmortem = if cfg.scenario == Scenario::Complex {
+            complex_postmortem(&incident, mode)?
+        } else {
+            sample_postmortem(&incident, mode)?
+        };
         std::fs::write(path, serde_json::to_string_pretty(&postmortem)?)?;
         println!("wrote sample postmortem {path}");
     }

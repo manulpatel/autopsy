@@ -1,4 +1,4 @@
-import { micros, percent } from '../graph';
+import { clock, micros, percent } from '../graph';
 import type { Report } from '../types';
 
 interface Props {
@@ -17,6 +17,7 @@ export function Evidence({ report, service }: Props) {
       </section>
     );
   }
+  const site = report.sites.find((x) => x.service === service);
   const verdict =
     info.status === 'anomalous'
       ? info.is_root_candidate
@@ -64,6 +65,23 @@ export function Evidence({ report, service }: Props) {
           </tr>
         </tbody>
       </table>
+      {site && site.steps.length > 0 && (
+        <>
+          <h3>Steps in the error rate</h3>
+          <ul className="steps">
+            {site.steps.map((st) => (
+              <li key={st.at}>
+                {clock(st.at)} UTC: {percent(st.from_per_mille)} → {percent(st.to_per_mille)} (
+                {st.rise_per_mille >= 0 ? '+' : '-'}
+                {percent(Math.abs(st.rise_per_mille))})
+                {st.explained_by.length > 0 && (
+                  <span className="muted"> · after {st.explained_by.join(', ')}</span>
+                )}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
       {info.example_traces.length > 0 && (
         <>
           <h3>Example failed traces</h3>

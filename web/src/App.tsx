@@ -133,6 +133,10 @@ export function App() {
     if (!report) return null;
     const top = report.ranking[0];
     if (!report.incident_onset) return 'No incident detected in this bundle.';
+    if (report.sites.length >= 2) {
+      const names = report.sites.map((x) => x.service).join(' and ');
+      return `${report.sites.length} services broke on their own: ${names}. Each has its own suspects below.`;
+    }
     if (!top) {
       return `${report.root_candidates.join(', ')} broke at ${clock(report.incident_onset)} UTC. No change qualifies as the cause.`;
     }

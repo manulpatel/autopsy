@@ -1,0 +1,44 @@
+{
+  "title": "SAMPLE (templated, not AI): a postmortem with false claims",
+  "claims": [
+    {
+      "text": "The gateway failed on its own.",
+      "check": {
+        "type": "fault_site",
+        "service": "gateway"
+      }
+    },
+    {
+      "text": "shipping also failed on its own.",
+      "check": {
+        "type": "fault_site",
+        "service": "shipping"
+      }
+    },
+    {
+      "text": "chg-0 is the most likely cause of the shipping failure.",
+      "check": {
+        "type": "site_cause",
+        "service": "shipping",
+        "change_id": "chg-0"
+      }
+    },
+    {
+      "text": "currency got worse in a second stage: its error rate rose by about 70.0% after chg-3.",
+      "check": {
+        "type": "step_rise",
+        "service": "currency",
+        "change_id": "chg-3",
+        "per_mille": 700,
+        "tolerance_per_mille": 100
+      }
+    },
+    {
+      "text": "currency recovered after chg-5 was rolled back.",
+      "check": {
+        "type": "recovered_after_revert",
+        "change_id": "chg-5"
+      }
+    }
+  ]
+}

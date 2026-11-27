@@ -1,4 +1,4 @@
-import { clock } from '../graph';
+import { clock, groupedSites, revertText } from '../graph';
 import type { Report, UnrankedReason } from '../types';
 
 interface Props {
@@ -15,14 +15,59 @@ const REASONS: Record<UnrankedReason, string> = {
 
 /** Ranked suspect changes, with a switch to rule one out and re-rank. */
 export function Suspects({ report, excluded, onToggle }: Props) {
+  const sites = groupedSites(report);
   return (
     <section className="card">
       <h2>Suspects</h2>
-      {report.ranking.length === 0 && (
+      {report.ranking.length === 0 && !sites && (
         <p className="muted">No change qualifies as a suspect in this bundle.</p>
       )}
+      {sites && (
+        <p className="hint">
+          {sites.length} services broke on their own, so each gets its own list. A change that
+          touches several of them can appear in more than one.
+        </p>
+      )}
+      {sites &&
+        sites.map((site) => (
+          <div key={site.service} className="site-group">
+            <h3>
+              {site.service} <span className="muted">broke at {clock(site.onset)} UTC</span>
+            </h3>
+            {site.suspects.length === 0 && <p className="muted">No change qualifies for this service.</p>}
+            <ol className="suspects">
+              {site.suspects.map((r, i) => {
+                const revert = revertText(r.evidence);
+                return (
+                  <li key={r.change} className={i === 0 ? 'top' : ''}>
+                    <div className="suspect-row">
+                      <span className="rank">#{i + 1}</span>
+                      <div className="suspect-main">
+                        <div>
+                          <code>{r.change}</code> · {r.description}
+                        </div>
+                        <div className="muted">
+                          {clock(r.at_unix_secs)} UTC · {r.seconds_before_onset}s before {site.service} broke
+                        </div>
+                        {revert && (
+                          <div className={`revert ${r.evidence.status}`}>{revert}</div>
+                        )}
+                        <div className="score-track" title={`score ${r.score} of 1000`}>
+                          <div className="score-fill" style={{ width: `${r.score / 10}%` }} />
+                        </div>
+                      </div>
+                      <button className="ghost" onClick={() => onToggle(r.change)}>
+                        Rule out
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ol>
+          </div>
+        ))}
       <ol className="suspects">
-        {report.ranking.map((r, i) => (
+        {(sites ? [] : report.ranking).map((r, i) => (
           <li key={r.change} className={i === 0 ? 'top' : ''}>
             <div className="suspect-row">
               <span className="rank">#{i + 1}</span>
@@ -34,6 +79,9 @@ export function Suspects({ report, excluded, onToggle }: Props) {
                 <div className="muted">
                   {clock(r.at_unix_secs)} UTC · {r.seconds_before_onset}s before {r.service} broke
                 </div>
+                {revertText(r.evidence) && (
+                  <div className={`revert ${r.evidence.status}`}>{revertText(r.evidence)}</div>
+                )}
                 <div className="score-track" title={`score ${r.score} of 1000`}>
                   <div className="score-fill" style={{ width: `${r.score / 10}%` }} />
                 </div>

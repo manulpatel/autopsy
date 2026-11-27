@@ -24,6 +24,43 @@ export interface ServiceReport {
   example_traces: string[];
 }
 
+/** Did undoing a change make the service recover? Revert evidence can be a coincidence. */
+export type RevertStatus = 'confirmed' | 'partial' | 'none' | 'no_data' | 'no_revert';
+export interface RevertEvidence {
+  status: RevertStatus;
+  reverted_by: string | null;
+  /** Share of the fault that went away, per mille. Only when measured. */
+  recovery_per_mille: number | null;
+  before_per_mille: number | null;
+  after_per_mille: number | null;
+}
+/** A lasting jump (or drop) in a fault site's error rate. */
+export interface Step {
+  /** Unix seconds of the first bucket of the step. */
+  at: number;
+  from_per_mille: number;
+  to_per_mille: number;
+  /** Negative for a drop. */
+  rise_per_mille: number;
+  explained_by: string[];
+}
+/** A change that could have caused one fault site. */
+export interface SiteSuspect {
+  change: string;
+  description: string;
+  at_unix_secs: number;
+  seconds_before_onset: number;
+  score: number;
+  evidence: RevertEvidence;
+}
+/** A service that broke on its own, with its own onset, steps and suspects. */
+export interface FaultSite {
+  service: string;
+  onset: number;
+  signal: 'errors' | 'latency' | 'both';
+  steps: Step[];
+  suspects: SiteSuspect[];
+}
 export interface RankedChange {
   change: string;
   service: string;
@@ -32,6 +69,9 @@ export interface RankedChange {
   at_unix_secs: number;
   seconds_before_onset: number;
   score: number;
+  touches: string[];
+  explains: string[];
+  evidence: RevertEvidence;
 }
 
 export type UnrankedReason = 'excluded' | 'no_matching_service' | 'after_onset';
@@ -46,6 +86,7 @@ export interface Report {
   incident_onset: number | null;
   services: ServiceReport[];
   root_candidates: string[];
+  sites: FaultSite[];
   ranking: RankedChange[];
   unranked: UnrankedChange[];
   notes: string[];

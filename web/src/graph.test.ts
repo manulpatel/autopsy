@@ -6,6 +6,7 @@ import {
   healthOf,
   layout,
   micros,
+  revertText,
   percent,
   seriesOf,
   uniqueEdges,
@@ -112,5 +113,21 @@ describe('numbers', () => {
     expect(micros(950)).toBe('950 µs');
     expect(micros(12_500)).toBe('12.5 ms');
     expect(clock(1_700_000_600)).toBe('22:23:20');
+  });
+});
+
+describe('revertText', () => {
+  const base = { reverted_by: 'chg-2', recovery_per_mille: 997, before_per_mille: 415, after_per_mille: 8 };
+  it('says nothing when the change was never undone', () => {
+    expect(revertText({ status: 'no_revert', reverted_by: null, recovery_per_mille: null, before_per_mille: null, after_per_mille: null })).toBeNull();
+  });
+  it('shows the numbers and warns it can be a coincidence', () => {
+    const text = revertText({ status: 'confirmed', ...base });
+    expect(text).toContain('41.5% → 0.8%');
+    expect(text).toContain('recovered');
+    expect(text).toContain('coincidence');
+  });
+  it('admits when there is too little data', () => {
+    expect(revertText({ status: 'no_data', ...base })).toContain('too little data');
   });
 });
