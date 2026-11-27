@@ -13,7 +13,9 @@ engine, running in your browser as WebAssembly, check every claim.
 - **Claim checker**: each claim in an AI postmortem is `supported`, `contradicted` or `unverifiable`, with the real numbers.
 - **Wording check**: a separate field says whether the claim's sentence agrees with its own check (`matches`, `mismatch`, `not_checked`). A claim can be supported and still carry a wording mismatch, for example "errors reached 12%" next to a check of 31%. The verdict never depends on the sentence.
 - **Browser viewer**: the same engine as WebAssembly, no server. Service map, time slider, suspects, evidence, claims.
-- **Fake-incident generator** with a known cause and decoys, used to test the engine.
+- **Several culprits**: the engine reports each service that broke on its own as a *fault site*, with its own suspects, its own steps (lasting jumps or drops in the error rate, each tied to the changes just before it) and, when a change was later undone, revert evidence (did the error rate go back down?).
+- **More claim kinds**: `fault_site`, `site_cause`, `step_rise` and `recovered_after_revert`, checked the same way as the older ones.
+- **Fake-incident generator** with a known cause and decoys, used to test the engine. Scenarios: `single`, `two-sites`, `stepwise`, `shared-change`, `reverted-full`, `reverted-partial`, `complex`.
 - `autopsy-recorder analyze` command-line tool.
 
 ## Not built yet
@@ -37,7 +39,8 @@ cargo run -p autopsy-recorder -- analyze web/public/samples/shop-outage.autopsy 
 # Make a new fake incident (known cause) and a sample postmortem
 cargo run -p autopsy-core --features synth --example synth -- --seed 7 \
     --out my.autopsy --postmortem my.pm.json [--tampered | --wording-lie]
-# Incidents with several culprits (answer key printed): two-sites, stepwise, shared-change
+# Incidents with several culprits (answer key printed): two-sites, stepwise, shared-change,
+# reverted-full, reverted-partial, complex (the last one also writes a two-site postmortem)
 cargo run -p autopsy-core --features synth --example synth -- --seed 4 --services 10 \
     --buckets 100 --fault-bucket 40 --scenario two-sites --out two.autopsy [--noise 130]
 
@@ -64,6 +67,15 @@ checks each claim's structured assertion. A separate wording check compares the 
 The wording check does not catch a wrong direction ("errors fell" next to a rising number),
 negation ("did not fail") or vague sentences, and one right figure next to a wrong one still passes.
 It reads UTC clock times only.
+
+Limits of the several-culprit analysis:
+- A culprit hidden behind a victim is not found: a service only counts as a fault site when none of the services it calls is broken too.
+- Steps use the error rate only. A latency-only fault has a site but no steps.
+- Ramps, and jumps smaller than 10 percentage points, are not found as steps.
+- Two changes that land in the same window can be blamed for a joint step; the engine lists both and does not split it.
+- Interaction effects (two changes that only break things together) are not modelled.
+- The thresholds were tuned on synthetic incidents, not on real recordings.
+- Revert evidence can be a coincidence: the service may have recovered for another reason at the same moment. It raises a suspect, it does not prove it.
 
 ## License
 MIT

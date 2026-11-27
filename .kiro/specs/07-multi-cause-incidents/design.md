@@ -188,3 +188,9 @@ A single-culprit incident already works, and the golden test keeps it that way.
 2. Is 120 s the right window when the demo's metrics lag?
 3. Can one recording hold two flags flipped at different times without them interfering (shared services)?
 4. Do victims need their own onset split after all (the dilution limit above)?
+
+## Amendment (2026-11-28): step detection uses a z-test, not MAD
+
+The plateau/MAD detector described above was replaced. On real-looking data it missed +150 steps and invented steps. The shipped detector (`steps.rs`) uses binary segmentation: split the judged buckets where a two-proportion z-test on pooled (errors, requests) is largest, keep a split if the jump is at least `MIN_STEP_PM` (100) and z squared is at least `STEP_Z_SQUARED` (16), with at least 3 judged buckets on each side, at most `MAX_STEPS_PER_SITE` (8) steps, integer maths only. Requirement 40's "MAD_FACTOR" text is superseded by this.
+
+A new generator scenario, `Complex`, combines everything: site A in two stages, site B broken by a deploy that also touches a healthy service, and a rollback of that deploy.
