@@ -14,7 +14,7 @@ use autopsy_core::{analyze, ChangeId, ServiceId};
 
 const USAGE: &str = "usage: synth [--seed N] [--services 3..12] [--buckets 30..360]\n\
                      \x20            [--fault-bucket N] [--requests 20..2000]\n\
-                     \x20            [--scenario single|two-sites|stepwise|shared-change] [--noise 0..1000]\n\
+                     \x20            [--scenario single|two-sites|stepwise|shared-change|reverted-full|reverted-partial] [--noise 0..1000]\n\
                      \x20            [--out FILE] [--json]\n\
                      \x20            [--postmortem FILE [--tampered | --wording-lie]]\n\
                      --postmortem writes a TEMPLATED sample postmortem (not AI-written):\n\
@@ -198,6 +198,8 @@ fn parse_scenario(name: &str) -> Result<Scenario, String> {
         "two-sites" => Ok(Scenario::TwoSites),
         "stepwise" => Ok(Scenario::Stepwise),
         "shared-change" => Ok(Scenario::SharedChange),
+        "reverted-full" => Ok(Scenario::RevertedFull),
+        "reverted-partial" => Ok(Scenario::RevertedPartial),
         other => Err(format!("unknown scenario: {other}\n{USAGE}")),
     }
 }

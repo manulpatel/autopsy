@@ -313,7 +313,9 @@ pub fn check_wording(text: &str, check: &Check, known_changes: &[&ChangeId]) -> 
             tolerance_per_mille,
             ..
         } => compare_percents(text, service.as_str(), *per_mille, *tolerance_per_mille),
-        Check::TopChange { change_id } => check_top_change(text, change_id, known_changes),
+        Check::TopChange { change_id } | Check::RecoveredAfterRevert { change_id } => {
+            check_top_change(text, change_id, known_changes)
+        }
         Check::ErrorRate {
             service,
             per_mille,

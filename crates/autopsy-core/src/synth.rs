@@ -1283,11 +1283,7 @@ mod tests {
     /// may sit within two minutes before one of its steps.
     #[test]
     fn no_decoy_competes_with_a_true_change_in_any_scenario() {
-        for scenario in [
-            Scenario::TwoSites,
-            Scenario::Stepwise,
-            Scenario::SharedChange,
-        ] {
+        for scenario in Scenario::ALL.into_iter().skip(1) {
             for seed in 0..30 {
                 let inc = incident(&scenario_config(seed, scenario));
                 for site in &inc.truth.sites {
@@ -1311,13 +1307,54 @@ mod tests {
     }
 
     #[test]
-    fn every_scenario_is_deterministic() {
-        for scenario in [
-            Scenario::Single,
-            Scenario::TwoSites,
-            Scenario::Stepwise,
-            Scenario::SharedChange,
+    fn a_reverted_incident_has_a_fault_then_a_revert_that_undoes_it() {
+        for (scenario, undone, recovery, after_range) in [
+            (Scenario::RevertedFull, 400, 1000, 0..=60),
+            (Scenario::RevertedPartial, 240, 600, 120..=230),
         ] {
+            for seed in 0..30 {
+                let inc = incident(&scenario_config(seed, scenario));
+                assert_eq!(inc.truth.sites.len(), 1, "{scenario:?} seed {seed}");
+                let site = &inc.truth.sites[0];
+                assert_eq!(site.steps.len(), 2);
+                assert_eq!(site.steps[0].rise_pm, 400);
+                assert_eq!(site.steps[1].rise_pm, -undone);
+                assert_eq!(site.recovery_pm, Some(recovery));
+                // The second change undoes the first, later, on the same service.
+                let cause = change_of(&inc, &site.steps[0].change);
+                let revert = change_of(&inc, &site.steps[1].change);
+                assert_eq!(revert.reverts.as_ref(), Some(&cause.id), "seed {seed}");
+                assert!(revert.at_unix_secs > cause.at_unix_secs);
+                assert_true_change_fits(&inc, site, &site.steps[0]);
+                assert_true_change_fits(&inc, site, &site.steps[1]);
+                // In the numbers: about 41% while broken, then back to normal (or 17%).
+                let (f, r) = (
+                    bucket_number(site.steps[0].at),
+                    bucket_number(site.steps[1].at),
+                );
+                let service = site.service.as_str();
+                assert!(
+                    pooled_rate_pm(&inc, service, f + 2, r) >= 330,
+                    "{scenario:?} seed {seed}"
+                );
+                let after = pooled_rate_pm(&inc, service, r + 2, 100);
+                assert!(
+                    after_range.contains(&after),
+                    "{scenario:?} seed {seed}: after {after}"
+                );
+            }
+        }
+        // Other scenarios undo nothing.
+        for scenario in [Scenario::Single, Scenario::Stepwise, Scenario::TwoSites] {
+            let inc = incident(&scenario_config(2, scenario));
+            assert!(inc.truth.sites.iter().all(|s| s.recovery_pm.is_none()));
+            assert!(inc.bundle.changes().iter().all(|c| c.reverts.is_none()));
+        }
+    }
+
+    #[test]
+    fn every_scenario_is_deterministic() {
+        for scenario in Scenario::ALL {
             for seed in 0..5 {
                 let cfg = scenario_config(seed, scenario);
                 assert_eq!(generate(&cfg), generate(&cfg), "{scenario:?} seed {seed}");
@@ -1419,10 +1456,10 @@ mod tests {
         #[test]
         fn every_scenario_gives_a_valid_bundle_and_a_consistent_key(
             seed in any::<u64>(),
-            which in 0_usize..4,
+            which in 0_usize..6,
             noisy in any::<bool>(),
         ) {
-            let scenario = [Scenario::Single, Scenario::TwoSites, Scenario::Stepwise, Scenario::SharedChange][which];
+            let scenario = Scenario::ALL[which];
             let cfg = SynthConfig {
                 noise_pm: if noisy { 130 } else { 0 },
                 ..scenario_config(seed, scenario)

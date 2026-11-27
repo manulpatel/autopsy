@@ -90,6 +90,9 @@ pub enum Check {
         per_mille: u64,
         tolerance_per_mille: u64,
     },
+    /// "This change was undone, and the service recovered." `change_id` is the
+    /// change that was undone, not the one that undid it.
+    RecoveredAfterRevert { change_id: ChangeId },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -182,7 +185,8 @@ pub fn parse_postmortem(bytes: &[u8]) -> Result<Postmortem, PostmortemError> {
             Check::RootCause { .. }
             | Check::TopChange { .. }
             | Check::FaultSite { .. }
-            | Check::SiteCause { .. } => {}
+            | Check::SiteCause { .. }
+            | Check::RecoveredAfterRevert { .. } => {}
         }
     }
     Ok(postmortem)
@@ -239,6 +243,7 @@ fn check_one(report: &Report, check: &Check) -> (Status, String) {
             per_mille,
             tolerance_per_mille,
         } => check_step_rise(report, service, change_id, *per_mille, *tolerance_per_mille),
+        Check::RecoveredAfterRevert { change_id } => check_recovered(report, change_id),
     }
 }
 
@@ -608,6 +613,88 @@ fn check_step_rise(
     )
 }
 
+fn check_recovered(report: &Report, change_id: &ChangeId) -> (Status, String) {
+    use crate::analysis::RevertStatus;
+    if !knows_change(report, change_id) {
+        return (
+            Status::Unverifiable,
+            format!("The bundle has no change named {}.", change_id.as_str()),
+        );
+    }
+    if report.incident_onset.is_none() {
+        return no_incident();
+    }
+    // Every site this change is a suspect for, with the evidence measured there.
+    let found: Vec<(&ServiceId, &crate::analysis::RevertEvidence)> = report
+        .sites
+        .iter()
+        .filter_map(|site| {
+            site.suspects
+                .iter()
+                .find(|s| &s.change == change_id)
+                .map(|s| (&site.service, &s.evidence))
+        })
+        .collect();
+    let informative = found
+        .iter()
+        .find(|(_, e)| !matches!(e.status, RevertStatus::NoRevert | RevertStatus::NoData));
+    let Some((service, evidence)) = informative.or(found.first()) else {
+        return (
+            Status::Unverifiable,
+            format!(
+                "{} is not a suspect for any fault site, so no recovery was measured.",
+                change_id.as_str()
+            ),
+        );
+    };
+    let revert = evidence
+        .reverted_by
+        .as_ref()
+        .map_or("another change", |c| c.as_str());
+    let numbers = || {
+        format!(
+            "{}'s error rate went from {} to {} (recovery {})",
+            service.as_str(),
+            percent(evidence.before_per_mille.unwrap_or(0)),
+            percent(evidence.after_per_mille.unwrap_or(0)),
+            percent(evidence.recovery_per_mille.unwrap_or(0))
+        )
+    };
+    match evidence.status {
+        RevertStatus::Confirmed => (
+            Status::Supported,
+            format!("{} was undone by {revert}: {}.", change_id.as_str(), numbers()),
+        ),
+        RevertStatus::Partial => (
+            Status::Contradicted,
+            format!(
+                "{} was undone by {revert}, but the service recovered only partly: {}.",
+                change_id.as_str(),
+                numbers()
+            ),
+        ),
+        RevertStatus::NotRecovered => (
+            Status::Contradicted,
+            format!(
+                "{} was undone by {revert}, but the service did not recover: {}.",
+                change_id.as_str(),
+                numbers()
+            ),
+        ),
+        RevertStatus::NoData => (
+            Status::Unverifiable,
+            format!(
+                "{} was undone by {revert}, but the bundle has too little data around the revert to measure recovery.",
+                change_id.as_str()
+            ),
+        ),
+        RevertStatus::NoRevert => (
+            Status::Unverifiable,
+            format!("{} was never undone in this bundle.", change_id.as_str()),
+        ),
+    }
+}
+
 fn unknown_service(service: &ServiceId) -> (Status, String) {
     (
         Status::Unverifiable,
@@ -780,6 +867,9 @@ mod tests {
                     change_id: inc.truth.change_id.clone(),
                     per_mille: 400,
                     tolerance_per_mille: 60,
+                },
+                Check::RecoveredAfterRevert {
+                    change_id: inc.truth.change_id.clone(),
                 },
             ]
         }
@@ -1139,6 +1229,61 @@ mod tests {
             assert_eq!(
                 (lie.status, lie.wording.status),
                 (Status::Supported, WordingStatus::Mismatch)
+            );
+        }
+
+        #[test]
+        fn a_recovery_claim_is_checked_against_the_measured_recovery() {
+            for (scenario, expected) in [
+                (Scenario::RevertedFull, Status::Supported),
+                (Scenario::RevertedPartial, Status::Contradicted),
+            ] {
+                let (inc, report) = scenario_setup(3, scenario);
+                let cause = inc.truth.sites[0].steps[0].change.clone();
+                let r = one(&report, Check::RecoveredAfterRevert { change_id: cause });
+                assert_eq!(r.status, expected, "{}", r.detail);
+                if expected == Status::Contradicted {
+                    assert!(r.detail.contains("only partly"), "{}", r.detail);
+                }
+            }
+            // Never undone, or unknown: the bundle cannot say.
+            let (inc, report) = setup();
+            let never = one(
+                &report,
+                Check::RecoveredAfterRevert {
+                    change_id: inc.truth.change_id.clone(),
+                },
+            );
+            assert_eq!(never.status, Status::Unverifiable);
+            assert!(never.detail.contains("never undone"), "{}", never.detail);
+            let unknown = one(
+                &report,
+                Check::RecoveredAfterRevert {
+                    change_id: ChangeId::new("chg-999"),
+                },
+            );
+            assert_eq!(unknown.status, Status::Unverifiable);
+        }
+
+        // A drop is not a rise, even when its size matches the claim.
+        #[test]
+        fn a_step_rise_claim_is_not_satisfied_by_a_drop() {
+            let (inc, report) = scenario_setup(3, Scenario::RevertedFull);
+            let revert = inc.truth.sites[0].steps[1].change.clone();
+            let r = one(
+                &report,
+                Check::StepRise {
+                    service: inc.truth.sites[0].service.clone(),
+                    change_id: revert,
+                    per_mille: 400,
+                    tolerance_per_mille: 60,
+                },
+            );
+            assert_eq!(r.status, Status::Contradicted, "{}", r.detail);
+            assert!(
+                r.detail.contains('-'),
+                "the real step is a drop: {}",
+                r.detail
             );
         }
 

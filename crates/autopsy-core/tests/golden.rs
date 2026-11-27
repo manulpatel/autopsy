@@ -49,8 +49,9 @@ mod golden {
         ),
     ];
 
-    /// Remove what spec 07 adds, so the rest can be compared with the old answer.
-    /// Today nothing is added yet, so this removes nothing.
+    /// Remove what spec 07 adds (`sites`, and `touches`, `explains` and
+    /// `evidence` on each ranked change), so the rest can be compared with the
+    /// old answer.
     fn strip_new_fields(report: &mut Value) {
         if let Some(object) = report.as_object_mut() {
             object.remove("sites");
@@ -59,6 +60,7 @@ mod golden {
                     if let Some(entry) = entry.as_object_mut() {
                         entry.remove("touches");
                         entry.remove("explains");
+                        entry.remove("evidence");
                     }
                 }
             }

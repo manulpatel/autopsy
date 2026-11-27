@@ -11,8 +11,8 @@ the engine at commit `ccecb67`, BEFORE spec 07 (several culprits) changed it:
 They were written by `autopsy-recorder analyze FILE [--postmortem FILE] --json`.
 
 `tests/golden.rs` requires today's engine to reproduce them, ignoring the
-fields spec 07 adds (`sites`, and `touches` / `explains` on each ranked
-change). That is the proof that incidents with one culprit keep their exact
+fields spec 07 adds (`sites`, and `touches`, `explains` and `evidence` on
+each ranked change). That is the proof that incidents with one culprit keep their exact
 old answers.
 
 **Do not regenerate these files to make a test pass.** Change them only when

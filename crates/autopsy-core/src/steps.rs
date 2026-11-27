@@ -201,6 +201,88 @@ fn best_split(sums: &Prefix, a: usize, b: usize) -> Option<(u128, usize)> {
     best
 }
 
+/// Buckets to wait after the revert's own bucket before measuring the level
+/// "after". A flip takes a while to reach every instance, and the revert's own
+/// bucket holds both states.
+pub const REVERT_SETTLE_BUCKETS: usize = 6;
+/// How many judged buckets are pooled on each side of a revert.
+pub const RECOVERY_WINDOW: usize = 6;
+
+/// How far an error level fell after a revert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recovery {
+    /// Pooled error rate (per mille) just before the revert.
+    pub before_pm: u64,
+    /// Pooled error rate (per mille) well after it.
+    pub after_pm: u64,
+    /// How much of the rise above normal went away: 0 (none) to 1000 (all of it).
+    pub recovery_pm: u64,
+}
+
+/// Compare the error level just before a revert with the level well after it.
+///
+/// `buckets` are ALL the buckets of the window (the index is the bucket
+/// number), `onset_index` is where the site broke and `revert_index` the
+/// bucket the revert happened in. Returns `None` if there are fewer than
+/// `PERSISTENCE` judged buckets on either side, or if the level before the
+/// revert was not clearly above normal (nothing to recover from).
+pub fn measure_recovery(
+    buckets: &[Bucket],
+    onset_index: usize,
+    revert_index: usize,
+    baseline_pm: u64,
+) -> Option<Recovery> {
+    if revert_index >= buckets.len() || onset_index >= revert_index {
+        return None;
+    }
+    let before: Vec<(u64, u64)> = buckets[onset_index..revert_index]
+        .iter()
+        .rev()
+        .filter_map(|b| *b)
+        .take(RECOVERY_WINDOW)
+        .collect();
+    let after_from = revert_index.saturating_add(REVERT_SETTLE_BUCKETS);
+    let after: Vec<(u64, u64)> = buckets
+        .get(after_from..)
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|b| *b)
+        .take(RECOVERY_WINDOW)
+        .collect();
+    if before.len() < PERSISTENCE || after.len() < PERSISTENCE {
+        return None;
+    }
+    let before_pm = pooled_rate(&before);
+    let after_pm = pooled_rate(&after);
+    // The rise above normal that could have been taken away.
+    let gained = before_pm.checked_sub(baseline_pm)?;
+    if gained < MIN_STEP_PM {
+        return None;
+    }
+    let lost = before_pm.saturating_sub(after_pm);
+    let recovery = (u128::from(lost) * 1000 / u128::from(gained)).min(1000);
+    Some(Recovery {
+        before_pm,
+        after_pm,
+        recovery_pm: u64::try_from(recovery).unwrap_or(1000),
+    })
+}
+
+/// Errors per 1000 requests over some buckets.
+fn pooled_rate(buckets: &[(u64, u64)]) -> u64 {
+    let (errors, requests) = buckets.iter().fold((0_u128, 0_u128), |(e, c), (be, bc)| {
+        (
+            e.saturating_add(u128::from(*be)),
+            c.saturating_add(u128::from(*bc)),
+        )
+    });
+    if requests == 0 {
+        0
+    } else {
+        u64::try_from(errors.saturating_mul(1000) / requests).unwrap_or(u64::MAX)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,6 +396,51 @@ mod tests {
         let scan = find_steps(&buckets, 10);
         assert_eq!(scan.steps.len(), MAX_STEPS_PER_SITE);
         assert!(scan.truncated);
+    }
+
+    // ----- recovery after a revert -----
+
+    #[test]
+    fn a_full_recovery_is_measured_as_1000() {
+        // 10 healthy, 20 at 40%, revert in bucket 29, then 20 healthy again.
+        let buckets = join(&[at(10, 100, 10), at(400, 100, 20), at(10, 100, 20)]);
+        let r = measure_recovery(&buckets, 10, 29, 10).expect("measurable");
+        assert_eq!((r.before_pm, r.after_pm, r.recovery_pm), (400, 10, 1000));
+    }
+
+    #[test]
+    fn a_partial_recovery_is_measured_in_between() {
+        let buckets = join(&[at(10, 100, 10), at(410, 100, 20), at(170, 100, 20)]);
+        let r = measure_recovery(&buckets, 10, 29, 10).expect("measurable");
+        // 410 -> 170 removes 240 of the 400 above normal: 60%.
+        assert_eq!(r.recovery_pm, 600);
+    }
+
+    #[test]
+    fn no_recovery_is_measured_as_zero_and_getting_worse_is_not_negative() {
+        let same = join(&[at(10, 100, 10), at(400, 100, 20), at(400, 100, 20)]);
+        assert_eq!(
+            measure_recovery(&same, 10, 29, 10).map(|r| r.recovery_pm),
+            Some(0)
+        );
+        let worse = join(&[at(10, 100, 10), at(400, 100, 20), at(700, 100, 20)]);
+        assert_eq!(
+            measure_recovery(&worse, 10, 29, 10).map(|r| r.recovery_pm),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn a_revert_with_too_little_data_or_nothing_to_recover_from_is_not_measured() {
+        // Revert near the end: fewer than 3 judged buckets after the settling time.
+        let late = join(&[at(10, 100, 10), at(400, 100, 20), at(10, 100, 6)]);
+        assert_eq!(measure_recovery(&late, 10, 29, 10), None);
+        // The level before the revert was already normal.
+        let flat = join(&[at(10, 100, 10), at(60, 100, 20), at(10, 100, 20)]);
+        assert_eq!(measure_recovery(&flat, 10, 29, 10), None);
+        // Revert before the onset, or outside the window.
+        assert_eq!(measure_recovery(&flat, 10, 5, 10), None);
+        assert_eq!(measure_recovery(&flat, 10, 500, 10), None);
     }
 
     #[test]

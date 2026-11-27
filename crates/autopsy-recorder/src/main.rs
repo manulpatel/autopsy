@@ -150,12 +150,26 @@ fn print_report(report: &Report) {
                 );
             }
             for s in &site.suspects {
+                let revert = match (&s.evidence.reverted_by, s.evidence.recovery_per_mille) {
+                    (Some(by), Some(r)) => format!(
+                        "  [undone by {}: {:?}, recovery {}.{}%]",
+                        by.as_str(),
+                        s.evidence.status,
+                        r / 10,
+                        r % 10
+                    ),
+                    (Some(by), None) => {
+                        format!("  [undone by {}: {:?}]", by.as_str(), s.evidence.status)
+                    }
+                    _ => String::new(),
+                };
                 println!(
-                    "      {:<7} score {:>4}/1000  {:>4}s before its onset  {}",
+                    "      {:<7} score {:>4}/1000  {:>4}s before its onset  {}{}",
                     s.change.as_str(),
                     s.score,
                     s.seconds_before_onset,
-                    s.description
+                    s.description,
+                    revert
                 );
             }
         }

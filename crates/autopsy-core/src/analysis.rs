@@ -30,7 +30,7 @@ use crate::change::{ChangeId, ChangeKind, TraceId};
 use crate::histogram::Permille;
 use crate::ids::ServiceId;
 use crate::red::RedStats;
-use crate::steps::{find_steps, Bucket, MAX_STEPS_PER_SITE, MIN_STEP_PM};
+use crate::steps::{find_steps, measure_recovery, Bucket, MAX_STEPS_PER_SITE, MIN_STEP_PM};
 use crate::time::{BucketTs, BUCKET_SECS};
 
 // ----- tuning knobs (one place, each explained) -----
@@ -59,6 +59,10 @@ pub const MAX_FAULT_SITES: usize = 16;
 pub const MAX_SUSPECTS_PER_SITE: usize = 20;
 /// A step is explained by changes on its service up to this long before it.
 pub const STEP_WINDOW_SECS: i64 = 120;
+/// A revert "confirms" its target when this much of the fault went away (per mille).
+pub const RECOVERY_CONFIRMED_PM: u64 = 800;
+/// Below this, the revert changed (almost) nothing.
+pub const RECOVERY_PARTIAL_PM: u64 = 200;
 
 // ----- the report -----
 
@@ -127,6 +131,9 @@ pub struct RankedChange {
     /// Every fault site this change is a suspect for, sorted by name. `service`
     /// above is the best of them.
     pub explains: Vec<ServiceId>,
+    /// Was this change undone, and did the service recover? Measured at the
+    /// site named in `service`.
+    pub evidence: RevertEvidence,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -146,6 +153,61 @@ pub struct UnrankedChange {
     pub reason: UnrankedReason,
 }
 
+/// Did undoing a change make the service recover?
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevertStatus {
+    /// Undone, and at least 80% of the fault went away.
+    Confirmed,
+    /// Undone, and 20% to 79% of the fault went away (or it is still above normal).
+    Partial,
+    /// Undone, and less than 20% went away: the change probably was not the cause.
+    #[serde(rename = "none")]
+    NotRecovered,
+    /// Undone, but the bundle has too little data around the revert to tell.
+    NoData,
+    /// Never undone in this bundle.
+    NoRevert,
+}
+
+/// The evidence a revert gives for a suspect. A coincidence can fake it: the
+/// service may have recovered for another reason at the same moment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RevertEvidence {
+    pub status: RevertStatus,
+    /// The change that undid this one.
+    pub reverted_by: Option<ChangeId>,
+    /// Share of the fault that went away, per mille (only when measured).
+    pub recovery_per_mille: Option<u64>,
+    /// Error rate just before the revert, per mille (only when measured).
+    pub before_per_mille: Option<u64>,
+    /// Error rate well after the revert, per mille (only when measured).
+    pub after_per_mille: Option<u64>,
+}
+
+impl RevertEvidence {
+    fn no_revert() -> Self {
+        RevertEvidence {
+            status: RevertStatus::NoRevert,
+            reverted_by: None,
+            recovery_per_mille: None,
+            before_per_mille: None,
+            after_per_mille: None,
+        }
+    }
+
+    /// Sort order inside a site: a confirmed recovery first, a revert that
+    /// changed nothing last, everything else in between.
+    fn tier(&self) -> u8 {
+        match self.status {
+            RevertStatus::Confirmed => 0,
+            RevertStatus::Partial => 1,
+            RevertStatus::NoRevert | RevertStatus::NoData => 2,
+            RevertStatus::NotRecovered => 3,
+        }
+    }
+}
+
 /// A change that could have caused one particular fault site.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SiteSuspect {
@@ -156,6 +218,7 @@ pub struct SiteSuspect {
     pub seconds_before_onset: i64,
     /// 0..=1000, as for `RankedChange`, but measured at THIS site.
     pub score: u32,
+    pub evidence: RevertEvidence,
 }
 
 /// A lasting jump (or drop) in a fault site's error rate.
@@ -378,6 +441,33 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
     let mut site_suspects: BTreeMap<&ServiceId, Vec<SiteSuspect>> =
         site_list.iter().map(|(_, s)| (*s, Vec::new())).collect();
 
+    // What the revert evidence needs, per site: its buckets, its normal rate, its onset.
+    let site_data: BTreeMap<&ServiceId, SiteData> = site_list
+        .iter()
+        .filter_map(|(onset, service)| {
+            let buckets = series.get(service)?;
+            let full: Vec<Bucket> = (0..window.bucket_count())
+                .map(|i| {
+                    buckets
+                        .get(&bucket_at(window.start, i))
+                        .filter(|stats| stats.count() >= MIN_BUCKET_REQUESTS)
+                        .map(|stats| (stats.errors(), stats.count()))
+                })
+                .collect();
+            let baseline = error_pm(&pool(buckets, window.start, baseline_end)).unwrap_or(0);
+            let onset_index =
+                usize::try_from((onset.secs() - window.start.secs()) / BUCKET_SECS).unwrap_or(0);
+            Some((
+                *service,
+                SiteData {
+                    full,
+                    baseline,
+                    onset_index,
+                },
+            ))
+        })
+        .collect();
+
     let excluded_set: BTreeSet<&ChangeId> = excluded.iter().collect();
     let mut ranking = Vec::new();
     let mut unranked = Vec::new();
@@ -405,6 +495,10 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
                 continue; // after the service broke: cannot be the cause
             }
             let score = score_for_gap(gap);
+            let evidence = match site_data.get(service) {
+                Some(data) => revert_evidence(&change.id, data, bundle.changes(), window),
+                None => RevertEvidence::no_revert(),
+            };
             if let Some(list) = site_suspects.get_mut(service) {
                 list.push(SiteSuspect {
                     change: change.id.clone(),
@@ -412,6 +506,7 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
                     at_unix_secs: change.at_unix_secs,
                     seconds_before_onset: gap,
                     score,
+                    evidence: evidence.clone(),
                 });
                 explains.push(service.clone());
             }
@@ -428,6 +523,7 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
                     score,
                     touches: change.services.clone(),
                     explains: Vec::new(),
+                    evidence,
                 });
             }
         }
@@ -446,12 +542,26 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
             }),
         }
     }
-    ranking.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.change.cmp(&b.change)));
+    // A confirmed recovery first, then by score. Without reverts every change
+    // is in the same tier, so the order is the old one.
+    ranking.sort_by(|a, b| {
+        a.evidence
+            .tier()
+            .cmp(&b.evidence.tier())
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| a.change.cmp(&b.change))
+    });
 
     let mut sites = Vec::new();
     for (onset, service) in &site_list {
         let mut suspects = site_suspects.remove(service).unwrap_or_default();
-        suspects.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.change.cmp(&b.change)));
+        suspects.sort_by(|a, b| {
+            a.evidence
+                .tier()
+                .cmp(&b.evidence.tier())
+                .then_with(|| b.score.cmp(&a.score))
+                .then_with(|| a.change.cmp(&b.change))
+        });
         if suspects.len() > MAX_SUSPECTS_PER_SITE {
             notes.push(format!(
                 "{} has {} suspect changes; only the best {} are listed.",
@@ -497,6 +607,60 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
         unranked,
         sites,
         notes,
+    }
+}
+
+/// What the revert evidence needs to know about one fault site.
+struct SiteData {
+    /// Judged errors and requests of every bucket of the window.
+    full: Vec<Bucket>,
+    /// The site's normal error rate, per mille.
+    baseline: u64,
+    /// Bucket number of the site's onset.
+    onset_index: usize,
+}
+
+/// Was `change` undone by another change, and did the site recover afterwards?
+fn revert_evidence(
+    change: &ChangeId,
+    data: &SiteData,
+    changes: &[crate::change::ChangeEvent],
+    window: Window,
+) -> RevertEvidence {
+    // Bundle::new guarantees at most one change undoes a given change.
+    let Some(revert) = changes.iter().find(|c| c.reverts.as_ref() == Some(change)) else {
+        return RevertEvidence::no_revert();
+    };
+    let unmeasured = RevertEvidence {
+        status: RevertStatus::NoData,
+        reverted_by: Some(revert.id.clone()),
+        recovery_per_mille: None,
+        before_per_mille: None,
+        after_per_mille: None,
+    };
+    if revert.at_unix_secs < window.start.secs() || revert.at_unix_secs >= window.end.secs() {
+        return unmeasured;
+    }
+    let index = usize::try_from((revert.at_unix_secs - window.start.secs()) / BUCKET_SECS)
+        .unwrap_or(usize::MAX);
+    let Some(r) = measure_recovery(&data.full, data.onset_index, index, data.baseline) else {
+        return unmeasured;
+    };
+    let confirmed = r.recovery_pm >= RECOVERY_CONFIRMED_PM
+        && r.after_pm < data.baseline.saturating_add(MIN_ERROR_JUMP_PM);
+    let status = if confirmed {
+        RevertStatus::Confirmed
+    } else if r.recovery_pm >= RECOVERY_PARTIAL_PM {
+        RevertStatus::Partial
+    } else {
+        RevertStatus::NotRecovered
+    };
+    RevertEvidence {
+        status,
+        reverted_by: Some(revert.id.clone()),
+        recovery_per_mille: Some(r.recovery_pm),
+        before_per_mille: Some(r.before_pm),
+        after_per_mille: Some(r.after_pm),
     }
 }
 
@@ -1156,10 +1320,10 @@ mod tests {
             #[test]
             fn the_ranking_and_the_sites_agree(
                 seed in any::<u64>(),
-                which in 0_usize..4,
+                which in 0_usize..6,
                 noisy in any::<bool>(),
             ) {
-                let scenario = [Scenario::Single, Scenario::TwoSites, Scenario::Stepwise, Scenario::SharedChange][which];
+                let scenario = Scenario::ALL[which];
                 let cfg = SynthConfig {
                     seed,
                     services: 10,
@@ -1189,6 +1353,11 @@ mod tests {
                                 prop_assert!(l.score <= r.score);
                             }
                         }
+                    }
+                    // Without a revert in the bundle there is no revert evidence.
+                    let has_reverts = inc.bundle.changes().iter().any(|c| c.reverts.is_some());
+                    if !has_reverts {
+                        prop_assert!(report.ranking.iter().all(|r| r.evidence.status == RevertStatus::NoRevert));
                     }
                     // M1: the same bundle always gives the same report.
                     prop_assert_eq!(&report, &analyze(&inc.bundle, &[]));
@@ -1397,6 +1566,151 @@ mod tests {
             assert_eq!(steps[1].explained_by, vec![ChangeId::new("c2")]);
         }
 
+        // ----- revert evidence (spec 07, task 10.6) -----
+
+        #[test]
+        fn a_reverted_fault_is_confirmed_when_it_recovers_and_partial_when_it_half_does() {
+            for seed in 0..30 {
+                for (scenario, expected) in [
+                    (Scenario::RevertedFull, RevertStatus::Confirmed),
+                    (Scenario::RevertedPartial, RevertStatus::Partial),
+                ] {
+                    let inc = scenario_incident(seed, scenario);
+                    let report = analyze(&inc.bundle, &[]);
+                    let site = &report.sites[0];
+                    let cause = &inc.truth.sites[0].steps[0].change;
+                    let revert = &inc.truth.sites[0].steps[1].change;
+                    let first = &site.suspects[0];
+                    assert_eq!(&first.change, cause, "{scenario:?} seed {seed}");
+                    assert_eq!(
+                        first.evidence.status, expected,
+                        "{scenario:?} seed {seed}: {:?}",
+                        first.evidence
+                    );
+                    assert_eq!(first.evidence.reverted_by.as_ref(), Some(revert));
+                    let recovery = first.evidence.recovery_per_mille.expect("measured");
+                    if expected == RevertStatus::Confirmed {
+                        assert!(recovery >= 900, "seed {seed}: {recovery}");
+                    } else {
+                        assert!((300..=780).contains(&recovery), "seed {seed}: {recovery}");
+                    }
+                    // The drop is a step, and the revert explains it.
+                    assert_eq!(
+                        site.steps.len(),
+                        2,
+                        "{scenario:?} seed {seed}: {:?}",
+                        site.steps
+                    );
+                    assert!(site.steps[1].rise_per_mille < 0);
+                    assert_eq!(site.steps[1].explained_by, vec![revert.clone()]);
+                    // The overall ranking carries the same evidence.
+                    assert_eq!(&report.ranking[0].change, cause);
+                    assert_eq!(report.ranking[0].evidence, first.evidence);
+                }
+            }
+        }
+
+        /// One service, 40 buckets: 1% for 10, 40% for 15, then 1% (`recovers`)
+        /// or still 40%. Change `a` is 50 s before the end of the onset bucket,
+        /// `b` only 10 s (so `b` scores higher), and `r` at `revert_at` undoes `a`.
+        fn revert_bundle(recovers: bool, revert_at: i64) -> Bundle {
+            use crate::change::{ChangeEvent, ChangeKind};
+            let start = BucketTs::from_unix_secs(1_700_000_000);
+            let window = Window {
+                start,
+                end: bucket_at(start, 40),
+            };
+            let series = (0..40_u32)
+                .map(|b| {
+                    let errors = if b < 10 {
+                        2
+                    } else if b < 25 || !recovers {
+                        80
+                    } else {
+                        2
+                    };
+                    let mut stats = RedStats::new();
+                    for i in 0..200 {
+                        stats.record(1_000, i < errors);
+                    }
+                    SeriesEntry {
+                        service: ServiceId::new("svc"),
+                        bucket: bucket_at(start, b),
+                        stats,
+                    }
+                })
+                .collect();
+            let change = |id: &str, offset: i64, reverts: Option<&str>| ChangeEvent {
+                id: ChangeId::new(id),
+                at_unix_secs: 1_700_000_000 + offset,
+                services: vec![ServiceId::new("svc")],
+                kind: ChangeKind::Deploy,
+                description: id.to_owned(),
+                reverts: reverts.map(ChangeId::new),
+            };
+            let changes = vec![
+                change("a", 60, None),
+                change("b", 100, None),
+                change("r", revert_at, Some("a")),
+            ];
+            Bundle::new(window, series, vec![], changes, vec![]).expect("valid")
+        }
+
+        #[test]
+        fn a_confirmed_recovery_outranks_a_closer_change() {
+            let report = analyze(&revert_bundle(true, 240), &[]);
+            let site = &report.sites[0];
+            let order: Vec<&str> = site.suspects.iter().map(|s| s.change.as_str()).collect();
+            // b scores 857 and a only 545, but a was undone and the service recovered.
+            assert_eq!(order, ["a", "b"]);
+            assert_eq!(site.suspects[0].evidence.status, RevertStatus::Confirmed);
+            assert_eq!(site.suspects[1].evidence.status, RevertStatus::NoRevert);
+            assert!(site.suspects[0].score < site.suspects[1].score);
+            assert_eq!(report.ranking[0].change.as_str(), "a");
+            // The revert itself happened after the onset, so it is no suspect.
+            assert!(report
+                .unranked
+                .iter()
+                .any(|u| u.change.as_str() == "r" && u.reason == UnrankedReason::AfterOnset));
+            assert_eq!(site.steps.len(), 2);
+            assert_eq!(site.steps[1].explained_by, vec![ChangeId::new("r")]);
+        }
+
+        #[test]
+        fn a_revert_that_changed_nothing_sinks_the_suspect() {
+            let report = analyze(&revert_bundle(false, 240), &[]);
+            let order: Vec<&str> = report.sites[0]
+                .suspects
+                .iter()
+                .map(|s| s.change.as_str())
+                .collect();
+            assert_eq!(order, ["b", "a"]);
+            assert_eq!(
+                report.sites[0].suspects[1].evidence.status,
+                RevertStatus::NotRecovered
+            );
+            assert_eq!(
+                report.sites[0].suspects[1].evidence.recovery_per_mille,
+                Some(0)
+            );
+        }
+
+        #[test]
+        fn a_revert_too_close_to_the_end_gives_no_verdict_and_no_reordering() {
+            // The revert is in bucket 38: no room to see what happened after it.
+            let report = analyze(&revert_bundle(true, 385), &[]);
+            let site = &report.sites[0];
+            assert_eq!(site.suspects[0].change.as_str(), "b");
+            let a = site
+                .suspects
+                .iter()
+                .find(|s| s.change.as_str() == "a")
+                .expect("a");
+            assert_eq!(a.evidence.status, RevertStatus::NoData);
+            assert_eq!(a.evidence.reverted_by, Some(ChangeId::new("r")));
+            assert_eq!(a.evidence.recovery_per_mille, None);
+        }
+
         // A site flagged by latency alone has no error jump, so no steps.
         #[test]
         fn a_latency_only_site_has_no_steps_and_says_why() {
@@ -1441,10 +1755,10 @@ mod tests {
             #[test]
             fn steps_and_their_explanations_are_consistent(
                 seed in any::<u64>(),
-                which in 0_usize..4,
+                which in 0_usize..6,
                 noisy in any::<bool>(),
             ) {
-                let scenario = [Scenario::Single, Scenario::TwoSites, Scenario::Stepwise, Scenario::SharedChange][which];
+                let scenario = Scenario::ALL[which];
                 let cfg = SynthConfig {
                     seed,
                     services: 10,
