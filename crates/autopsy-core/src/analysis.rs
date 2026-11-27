@@ -1336,6 +1336,67 @@ mod tests {
             );
         }
 
+        // Two steps only 60 s apart, so one change falls inside BOTH windows.
+        // It must explain the earlier step only; the other change, which fits
+        // only the second window, explains the second.
+        #[test]
+        fn a_change_between_two_close_steps_explains_only_the_earliest_one() {
+            use crate::change::{ChangeEvent, ChangeKind};
+            let start = BucketTs::from_unix_secs(1_700_000_000);
+            let window = Window {
+                start,
+                end: bucket_at(start, 30),
+            };
+            let stats_with = |errors: u32| {
+                let mut stats = RedStats::new();
+                for i in 0..200 {
+                    stats.record(1_000, i < errors);
+                }
+                stats
+            };
+            // 1% for 10 buckets, then 30% for 6, then 55% for 14.
+            let series = (0..30_u32)
+                .map(|b| {
+                    let errors = if b < 10 {
+                        2
+                    } else if b < 16 {
+                        60
+                    } else {
+                        110
+                    };
+                    SeriesEntry {
+                        service: ServiceId::new("svc"),
+                        bucket: bucket_at(start, b),
+                        stats: stats_with(errors),
+                    }
+                })
+                .collect();
+            let change = |id: &str, offset: i64| ChangeEvent {
+                id: ChangeId::new(id),
+                at_unix_secs: 1_700_000_000 + offset,
+                services: vec![ServiceId::new("svc")],
+                kind: ChangeKind::Deploy,
+                description: id.to_owned(),
+                reverts: None,
+            };
+            // c1 is 5 s before step 1 (bucket 10 = +100 s); c2 is 10 s before step 2 (bucket 16 = +160 s).
+            let bundle = Bundle::new(
+                window,
+                series,
+                vec![],
+                vec![change("c1", 95), change("c2", 150)],
+                vec![],
+            )
+            .expect("valid");
+            let report = analyze(&bundle, &[]);
+            let steps = &report.sites[0].steps;
+            assert_eq!(steps.len(), 2, "{steps:?}");
+            assert_eq!(steps[0].at.secs(), 1_700_000_100);
+            assert_eq!(steps[1].at.secs(), 1_700_000_160);
+            assert_eq!(steps[0].explained_by, vec![ChangeId::new("c1")]);
+            assert_eq!(steps[1].explained_by, vec![ChangeId::new("c2")]);
+        }
+
         // A site flagged by latency alone has no error jump, so no steps.
         #[test]
         fn a_latency_only_site_has_no_steps_and_says_why() {
