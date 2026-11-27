@@ -125,6 +125,26 @@ fn print_report(report: &Report) {
             r.description
         );
     }
+    if !report.sites.is_empty() {
+        println!("\nFault sites (each service that broke on its own):");
+        for site in &report.sites {
+            println!(
+                "  {:<14} onset unix {}  signal {:?}",
+                site.service.as_str(),
+                site.onset.secs(),
+                site.signal
+            );
+            for s in &site.suspects {
+                println!(
+                    "      {:<7} score {:>4}/1000  {:>4}s before its onset  {}",
+                    s.change.as_str(),
+                    s.score,
+                    s.seconds_before_onset,
+                    s.description
+                );
+            }
+        }
+    }
     if !report.unranked.is_empty() {
         println!("\nNot suspects:");
         for u in &report.unranked {

@@ -52,6 +52,10 @@ pub const LATENCY_RATIO_PCT: u128 = 150;
 pub const SCORE_HALF_LIFE_SECS: u64 = 60;
 /// Example failed traces kept per service.
 pub const MAX_EXAMPLE_TRACES: usize = 3;
+/// Most fault sites listed in one report (more are mentioned in a note).
+pub const MAX_FAULT_SITES: usize = 16;
+/// Most suspects listed for one site.
+pub const MAX_SUSPECTS_PER_SITE: usize = 20;
 
 // ----- the report -----
 
@@ -115,6 +119,11 @@ pub struct RankedChange {
     pub seconds_before_onset: i64,
     /// 0..=1000. `1000 * 60 / (60 + seconds_before_onset)`.
     pub score: u32,
+    /// Every service this change names, sorted.
+    pub touches: Vec<ServiceId>,
+    /// Every fault site this change is a suspect for, sorted by name. `service`
+    /// above is the best of them.
+    pub explains: Vec<ServiceId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -134,6 +143,30 @@ pub struct UnrankedChange {
     pub reason: UnrankedReason,
 }
 
+/// A change that could have caused one particular fault site.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SiteSuspect {
+    pub change: ChangeId,
+    pub description: String,
+    pub at_unix_secs: i64,
+    /// Seconds from the change to the END of this site's onset bucket.
+    pub seconds_before_onset: i64,
+    /// 0..=1000, as for `RankedChange`, but measured at THIS site.
+    pub score: u32,
+}
+
+/// A service that broke on its own (anomalous, with no anomalous callee), with
+/// its own onset and its own list of suspect changes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FaultSite {
+    pub service: ServiceId,
+    /// First bucket of the first anomalous run of this service.
+    pub onset: BucketTs,
+    pub signal: Signal,
+    /// Best first: score at this site, then change id. At most `MAX_SUSPECTS_PER_SITE`.
+    pub suspects: Vec<SiteSuspect>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Report {
     pub window: Window,
@@ -146,6 +179,8 @@ pub struct Report {
     /// Best suspect first.
     pub ranking: Vec<RankedChange>,
     pub unranked: Vec<UnrankedChange>,
+    /// Every fault site, sorted by onset then name, at most `MAX_FAULT_SITES`.
+    pub sites: Vec<FaultSite>,
     /// Plain-language caveats about this particular analysis.
     pub notes: Vec<String>,
 }
@@ -162,6 +197,11 @@ impl Report {
 
     pub fn service(&self, name: &ServiceId) -> Option<&ServiceReport> {
         self.services.iter().find(|s| &s.service == name)
+    }
+
+    /// The fault site for this service, if it is one.
+    pub fn site(&self, name: &ServiceId) -> Option<&FaultSite> {
+        self.sites.iter().find(|s| &s.service == name)
     }
 }
 
@@ -258,7 +298,12 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
                 Some(d) if d.baseline_ok => ServiceStatus::Healthy,
                 _ => ServiceStatus::NoBaseline,
             };
-            let (before, after) = match incident_onset {
+            // A fault site is split at its OWN onset, so a fault that starts
+            // later is not diluted by healthy buckets. Every other service is
+            // split at the incident onset, as before. (With one site the two
+            // onsets are the same.)
+            let split = candidate_onset.get(service).copied().or(incident_onset);
+            let (before, after) = match split {
                 Some(split) => (
                     summarize(&pool(buckets, window.start, split)),
                     summarize(&pool(buckets, split, window.end)),
@@ -268,7 +313,7 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
                     summarize(&RedStats::new()),
                 ),
             };
-            let example_traces = match incident_onset {
+            let example_traces = match split {
                 Some(split) => bundle
                     .exemplars()
                     .iter()
@@ -292,7 +337,23 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
         })
         .collect();
 
-    // 4: rank the changes.
+    // 4: rank the changes, and give every fault site its own suspect list.
+    // A change that touches several broken services is scored at each of them.
+    let site_list: Vec<(BucketTs, &ServiceId)> = root_candidates
+        .iter()
+        .copied()
+        .take(MAX_FAULT_SITES)
+        .collect();
+    if root_candidates.len() > MAX_FAULT_SITES {
+        notes.push(format!(
+            "{} services broke on their own; only the first {} are listed as fault sites.",
+            root_candidates.len(),
+            MAX_FAULT_SITES
+        ));
+    }
+    let mut site_suspects: BTreeMap<&ServiceId, Vec<SiteSuspect>> =
+        site_list.iter().map(|(_, s)| (*s, Vec::new())).collect();
+
     let excluded_set: BTreeSet<&ChangeId> = excluded.iter().collect();
     let mut ranking = Vec::new();
     let mut unranked = Vec::new();
@@ -306,6 +367,7 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
         }
         let mut best: Option<RankedChange> = None;
         let mut touches_candidate = false;
+        let mut explains: Vec<ServiceId> = Vec::new();
         for service in &change.services {
             let Some(onset) = candidate_onset.get(service) else {
                 continue;
@@ -319,6 +381,16 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
                 continue; // after the service broke: cannot be the cause
             }
             let score = score_for_gap(gap);
+            if let Some(list) = site_suspects.get_mut(service) {
+                list.push(SiteSuspect {
+                    change: change.id.clone(),
+                    description: change.description.clone(),
+                    at_unix_secs: change.at_unix_secs,
+                    seconds_before_onset: gap,
+                    score,
+                });
+                explains.push(service.clone());
+            }
             // Strictly better only, and `services` is sorted, so ties go to
             // the alphabetically first service.
             if best.as_ref().is_none_or(|b| score > b.score) {
@@ -330,11 +402,16 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
                     at_unix_secs: change.at_unix_secs,
                     seconds_before_onset: gap,
                     score,
+                    touches: change.services.clone(),
+                    explains: Vec::new(),
                 });
             }
         }
         match best {
-            Some(ranked) => ranking.push(ranked),
+            Some(mut ranked) => {
+                ranked.explains = explains;
+                ranking.push(ranked);
+            }
             None => unranked.push(UnrankedChange {
                 change: change.id.clone(),
                 reason: if touches_candidate {
@@ -347,6 +424,31 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
     }
     ranking.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.change.cmp(&b.change)));
 
+    let mut sites = Vec::new();
+    for (onset, service) in &site_list {
+        let mut suspects = site_suspects.remove(service).unwrap_or_default();
+        suspects.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.change.cmp(&b.change)));
+        if suspects.len() > MAX_SUSPECTS_PER_SITE {
+            notes.push(format!(
+                "{} has {} suspect changes; only the best {} are listed.",
+                service.as_str(),
+                suspects.len(),
+                MAX_SUSPECTS_PER_SITE
+            ));
+            suspects.truncate(MAX_SUSPECTS_PER_SITE);
+        }
+        let signal = detections
+            .get(service)
+            .and_then(|d| d.signal)
+            .unwrap_or(Signal::Errors);
+        sites.push(FaultSite {
+            service: (*service).clone(),
+            onset: *onset,
+            signal,
+            suspects,
+        });
+    }
+
     Report {
         window,
         incident_onset,
@@ -354,6 +456,7 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
         root_candidates: root_candidates.iter().map(|(_, s)| (*s).clone()).collect(),
         ranking,
         unranked,
+        sites,
         notes,
     }
 }
@@ -642,7 +745,7 @@ mod tests {
     #[cfg(feature = "synth")]
     mod with_synth {
         use super::*;
-        use crate::synth::{generate, SynthConfig, SynthIncident};
+        use crate::synth::{generate, Scenario, SynthConfig, SynthIncident};
         use proptest::prelude::*;
 
         fn config(seed: u64, services: u8, buckets: u16, fault: u16, requests: u32) -> SynthConfig {
@@ -804,6 +907,161 @@ mod tests {
             let tiny = Bundle::new(window, vec![], vec![], vec![], vec![]).expect("valid");
             let report = analyze(&tiny, &[]);
             assert!(report.services.is_empty());
+        }
+
+        // ----- several culprits (spec 07, task 10.3) -----
+
+        fn scenario_incident(seed: u64, scenario: Scenario) -> SynthIncident {
+            incident(&SynthConfig {
+                seed,
+                services: 10,
+                buckets: 100,
+                fault_bucket: 40,
+                requests_per_bucket: 100,
+                scenario,
+                noise_pm: 0,
+            })
+        }
+
+        // M6: with one culprit the new view says the same as the old one.
+        #[test]
+        fn a_single_incident_has_one_site_that_matches_the_ranking() {
+            let inc = incident(&SynthConfig::default());
+            let report = analyze(&inc.bundle, &[]);
+            assert_eq!(report.sites.len(), 1);
+            let site = &report.sites[0];
+            assert_eq!(site.service, report.root_candidates[0]);
+            assert_eq!(Some(site.onset), report.incident_onset);
+            let site_order: Vec<&ChangeId> = site.suspects.iter().map(|s| &s.change).collect();
+            let rank_order: Vec<&ChangeId> = report.ranking.iter().map(|r| &r.change).collect();
+            assert_eq!(site_order, rank_order);
+            for (s, r) in site.suspects.iter().zip(&report.ranking) {
+                assert_eq!(s.score, r.score);
+                assert_eq!(s.seconds_before_onset, r.seconds_before_onset);
+            }
+            let only = vec![site.service.clone()];
+            assert!(report.ranking.iter().all(|r| r.explains == only));
+        }
+
+        #[test]
+        fn two_sites_get_their_own_suspects_with_their_true_change_first() {
+            for seed in 0..40 {
+                let inc = scenario_incident(seed, Scenario::TwoSites);
+                let report = analyze(&inc.bundle, &[]);
+                let found: Vec<&ServiceId> = report.sites.iter().map(|s| &s.service).collect();
+                let truth: Vec<&ServiceId> = inc.truth.sites.iter().map(|s| &s.service).collect();
+                assert_eq!(found, truth, "seed {seed}");
+                for (site, key) in report.sites.iter().zip(&inc.truth.sites) {
+                    assert_eq!(site.onset, key.onset, "seed {seed}");
+                    let first = site.suspects.first().map(|s| &s.change);
+                    assert_eq!(first, Some(&key.steps[0].change), "seed {seed}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_later_fault_is_not_diluted_by_the_earlier_one() {
+            for seed in 0..40 {
+                let inc = scenario_incident(seed, Scenario::TwoSites);
+                let report = analyze(&inc.bundle, &[]);
+                let second = &inc.truth.sites[1];
+                let entry = report.service(&second.service).expect("present");
+                let after = entry.after.error_per_mille.expect("had traffic");
+                let before = entry.before.error_per_mille.expect("had traffic");
+                // The real rate is about 41%. Split at the FIRST onset it came out near 27%.
+                assert!((350..=480).contains(&after), "seed {seed}: after {after}");
+                assert!(before < 40, "seed {seed}: before {before}");
+            }
+        }
+
+        #[test]
+        fn a_shared_change_explains_every_site_it_breaks() {
+            for seed in 0..40 {
+                let inc = scenario_incident(seed, Scenario::SharedChange);
+                let report = analyze(&inc.bundle, &[]);
+                let shared = &inc.truth.sites[0].steps[0].change;
+                let entry = report
+                    .ranking
+                    .iter()
+                    .find(|r| &r.change == shared)
+                    .expect("the shared change is ranked");
+                let mut broken: Vec<ServiceId> =
+                    inc.truth.sites.iter().map(|s| s.service.clone()).collect();
+                broken.sort();
+                assert_eq!(entry.explains, broken, "seed {seed}");
+                assert_eq!(entry.touches, broken, "seed {seed}");
+                assert_eq!(report.sites.len(), 2, "seed {seed}");
+                for site in &report.sites {
+                    assert_eq!(site.suspects.first().map(|s| &s.change), Some(shared));
+                }
+            }
+        }
+
+        #[test]
+        fn ruling_a_change_out_removes_it_from_its_site_only() {
+            let inc = scenario_incident(3, Scenario::TwoSites);
+            let first_key = inc.truth.sites[0].steps[0].change.clone();
+            let second_key = inc.truth.sites[1].steps[0].change.clone();
+            let report = analyze(&inc.bundle, std::slice::from_ref(&first_key));
+            assert!(report.sites[0]
+                .suspects
+                .iter()
+                .all(|s| s.change != first_key));
+            assert_eq!(
+                report.sites[1].suspects.first().map(|s| s.change.clone()),
+                Some(second_key)
+            );
+            assert!(report
+                .unranked
+                .iter()
+                .any(|u| u.change == first_key && u.reason == UnrankedReason::Excluded));
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(40))]
+
+            // M2 + M5: the ranking and the sites tell the same story, and stay small.
+            #[test]
+            fn the_ranking_and_the_sites_agree(
+                seed in any::<u64>(),
+                which in 0_usize..4,
+                noisy in any::<bool>(),
+            ) {
+                let scenario = [Scenario::Single, Scenario::TwoSites, Scenario::Stepwise, Scenario::SharedChange][which];
+                let cfg = SynthConfig {
+                    seed,
+                    services: 10,
+                    buckets: 100,
+                    fault_bucket: 40,
+                    requests_per_bucket: 100,
+                    scenario,
+                    noise_pm: if noisy { 120 } else { 0 },
+                };
+                if let Ok(inc) = generate(&cfg) {
+                    let report = analyze(&inc.bundle, &[]);
+                    prop_assert!(report.sites.len() <= MAX_FAULT_SITES);
+                    for site in &report.sites {
+                        prop_assert!(site.suspects.len() <= MAX_SUSPECTS_PER_SITE);
+                        prop_assert!(site.suspects.windows(2).all(|w| w[0].score >= w[1].score));
+                    }
+                    for r in &report.ranking {
+                        prop_assert!(r.explains.contains(&r.service));
+                        prop_assert!(r.explains.windows(2).all(|w| w[0] < w[1]));
+                        for site in &report.sites {
+                            let listed = site.suspects.iter().find(|s| s.change == r.change);
+                            prop_assert_eq!(listed.is_some(), r.explains.contains(&site.service));
+                            if site.service == r.service {
+                                prop_assert_eq!(listed.map(|s| s.score), Some(r.score));
+                            }
+                            if let Some(l) = listed {
+                                prop_assert!(l.score <= r.score);
+                            }
+                        }
+                    }
+                    // M1: the same bundle always gives the same report.
+                    prop_assert_eq!(&report, &analyze(&inc.bundle, &[]));
+                }
+            }
         }
 
         proptest! {
