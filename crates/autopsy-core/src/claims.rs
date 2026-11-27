@@ -74,6 +74,22 @@ pub enum Check {
         at_unix_secs: i64,
         tolerance_secs: i64,
     },
+    /// "This service broke on its own": it is a fault site, not a victim.
+    /// Unlike `root_cause`, this may be true for several services at once.
+    FaultSite { service: ServiceId },
+    /// "This change is the most likely cause of THIS service's failure."
+    /// Unlike `top_change`, it speaks about one site, not the whole incident.
+    SiteCause {
+        service: ServiceId,
+        change_id: ChangeId,
+    },
+    /// "This change made this service's error rate rise by about X per mille."
+    StepRise {
+        service: ServiceId,
+        change_id: ChangeId,
+        per_mille: u64,
+        tolerance_per_mille: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -149,7 +165,24 @@ pub fn parse_postmortem(bytes: &[u8]) -> Result<Postmortem, PostmortemError> {
                     ));
                 }
             }
-            Check::RootCause { .. } | Check::TopChange { .. } => {}
+            Check::StepRise {
+                per_mille,
+                tolerance_per_mille,
+                ..
+            } => {
+                if *per_mille > 1000 {
+                    return Err(PostmortemError::Invalid("per_mille is above 1000"));
+                }
+                if *tolerance_per_mille > MAX_TOLERANCE_PM {
+                    return Err(PostmortemError::Invalid(
+                        "error-rate tolerance is wider than 10 percentage points",
+                    ));
+                }
+            }
+            Check::RootCause { .. }
+            | Check::TopChange { .. }
+            | Check::FaultSite { .. }
+            | Check::SiteCause { .. } => {}
         }
     }
     Ok(postmortem)
@@ -198,6 +231,14 @@ fn check_one(report: &Report, check: &Check) -> (Status, String) {
             at_unix_secs,
             tolerance_secs,
         } => check_onset(report, service, *at_unix_secs, *tolerance_secs),
+        Check::FaultSite { service } => check_fault_site(report, service),
+        Check::SiteCause { service, change_id } => check_site_cause(report, service, change_id),
+        Check::StepRise {
+            service,
+            change_id,
+            per_mille,
+            tolerance_per_mille,
+        } => check_step_rise(report, service, change_id, *per_mille, *tolerance_per_mille),
     }
 }
 
@@ -364,6 +405,209 @@ fn check_onset(
     }
 }
 
+fn no_incident() -> (Status, String) {
+    (
+        Status::Unverifiable,
+        "No incident was detected in this bundle, so there are no fault sites.".to_owned(),
+    )
+}
+
+fn knows_change(report: &Report, change_id: &ChangeId) -> bool {
+    report.ranking.iter().any(|r| &r.change == change_id)
+        || report.unranked.iter().any(|u| &u.change == change_id)
+}
+
+fn check_fault_site(report: &Report, service: &ServiceId) -> (Status, String) {
+    let Some(entry) = report.service(service) else {
+        return unknown_service(service);
+    };
+    if report.incident_onset.is_none() {
+        return no_incident();
+    }
+    if report.site(service).is_some() || entry.is_root_candidate {
+        return (
+            Status::Supported,
+            format!(
+                "{} is a fault site: it broke at unix {} and none of the services it calls did.",
+                service.as_str(),
+                entry.onset.map_or(0, |o| o.secs())
+            ),
+        );
+    }
+    (
+        Status::Contradicted,
+        format!(
+            "{} is not a fault site: it is {}.",
+            service.as_str(),
+            describe_status(entry.status)
+        ),
+    )
+}
+
+fn check_site_cause(
+    report: &Report,
+    service: &ServiceId,
+    change_id: &ChangeId,
+) -> (Status, String) {
+    let Some(entry) = report.service(service) else {
+        return unknown_service(service);
+    };
+    if !knows_change(report, change_id) {
+        return (
+            Status::Unverifiable,
+            format!("The bundle has no change named {}.", change_id.as_str()),
+        );
+    }
+    if report.incident_onset.is_none() {
+        return no_incident();
+    }
+    let Some(site) = report.site(service) else {
+        return (
+            Status::Contradicted,
+            format!(
+                "{} is not a fault site ({}), so no change is its cause.",
+                service.as_str(),
+                describe_status(entry.status)
+            ),
+        );
+    };
+    let Some(top) = site.suspects.first() else {
+        return (
+            Status::Unverifiable,
+            format!(
+                "No change is a suspect for {}: nothing touched it before it broke, or all were ruled out.",
+                service.as_str()
+            ),
+        );
+    };
+    if &top.change == change_id {
+        return (
+            Status::Supported,
+            format!(
+                "{} is the top suspect for {} (score {}/1000): it touched {} {} s before that service broke.",
+                change_id.as_str(),
+                service.as_str(),
+                top.score,
+                service.as_str(),
+                top.seconds_before_onset
+            ),
+        );
+    }
+    let state = match site.suspects.iter().position(|s| &s.change == change_id) {
+        Some(i) => format!("it is ranked #{} for this service", i + 1),
+        None => "it is not a suspect for this service (it touches other services, happened after it broke, or was ruled out)".to_owned(),
+    };
+    (
+        Status::Contradicted,
+        format!(
+            "{} is the top suspect for {} (score {}/1000), not {}: {state}.",
+            top.change.as_str(),
+            service.as_str(),
+            top.score,
+            change_id.as_str()
+        ),
+    )
+}
+
+/// "+25.0 points" for a signed per-mille rise.
+fn points(rise_per_mille: i64) -> String {
+    let sign = if rise_per_mille < 0 { "-" } else { "+" };
+    let n = rise_per_mille.unsigned_abs();
+    format!("{sign}{}.{} points", n / 10, n % 10)
+}
+
+fn check_step_rise(
+    report: &Report,
+    service: &ServiceId,
+    change_id: &ChangeId,
+    claimed: u64,
+    tolerance: u64,
+) -> (Status, String) {
+    if report.service(service).is_none() {
+        return unknown_service(service);
+    }
+    if !knows_change(report, change_id) {
+        return (
+            Status::Unverifiable,
+            format!("The bundle has no change named {}.", change_id.as_str()),
+        );
+    }
+    let Some(site) = report.site(service) else {
+        return (
+            Status::Unverifiable,
+            format!(
+                "{} is not a fault site, so it has no steps.",
+                service.as_str()
+            ),
+        );
+    };
+    if site.steps.is_empty() {
+        return (
+            Status::Unverifiable,
+            format!(
+                "No steps were measured for {} (its error rate did not jump, or it had too little traffic).",
+                service.as_str()
+            ),
+        );
+    }
+    let explained: Vec<&crate::analysis::Step> = site
+        .steps
+        .iter()
+        .filter(|s| s.explained_by.contains(change_id))
+        .collect();
+    if explained.is_empty() {
+        let all: Vec<String> = site
+            .steps
+            .iter()
+            .map(|s| format!("{} at unix {}", points(s.rise_per_mille), s.at.secs()))
+            .collect();
+        return (
+            Status::Contradicted,
+            format!(
+                "No step of {} is explained by {}. Its steps: {}.",
+                service.as_str(),
+                change_id.as_str(),
+                all.join(", ")
+            ),
+        );
+    }
+    // The claim is about a RISE; look at the up-steps this change explains.
+    let rises: Vec<&&crate::analysis::Step> =
+        explained.iter().filter(|s| s.rise_per_mille > 0).collect();
+    let close = rises
+        .iter()
+        .find(|s| s.rise_per_mille.unsigned_abs().abs_diff(claimed) <= tolerance);
+    if let Some(step) = close {
+        return (
+            Status::Supported,
+            format!(
+                "{} explains a rise of {} at {} starting at unix {} (claimed {}, tolerance {}).",
+                change_id.as_str(),
+                points(step.rise_per_mille),
+                service.as_str(),
+                step.at.secs(),
+                percent(claimed),
+                percent(tolerance)
+            ),
+        );
+    }
+    let actual: Vec<String> = explained
+        .iter()
+        .map(|s| format!("{} at unix {}", points(s.rise_per_mille), s.at.secs()))
+        .collect();
+    (
+        Status::Contradicted,
+        format!(
+            "{} explains {} at {}, not a rise of {} (tolerance {}).",
+            change_id.as_str(),
+            actual.join(" and "),
+            service.as_str(),
+            percent(claimed),
+            percent(tolerance)
+        ),
+    )
+}
+
 fn unknown_service(service: &ServiceId) -> (Status, String) {
     (
         Status::Unverifiable,
@@ -442,11 +686,40 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn the_new_claim_kinds_parse_and_keep_their_limits() {
+        let json = r#"{
+            "title": "Two culprits",
+            "claims": [
+              {"text": "a broke.", "check": {"type": "fault_site", "service": "a"}},
+              {"text": "chg-1 did it.", "check": {"type": "site_cause", "service": "a", "change_id": "chg-1"}},
+              {"text": "a rose by 25%.", "check": {"type": "step_rise", "service": "a",
+                 "change_id": "chg-1", "per_mille": 250, "tolerance_per_mille": 60}}
+            ]}"#;
+        assert_eq!(
+            parse_postmortem(json.as_bytes())
+                .expect("valid")
+                .claims
+                .len(),
+            3
+        );
+        let bad = |per_mille: u64, tolerance: u64| {
+            format!(
+                r#"{{"title":"t","claims":[{{"text":"x","check":{{"type":"step_rise","service":"a",
+                "change_id":"c","per_mille":{per_mille},"tolerance_per_mille":{tolerance}}}}}]}}"#
+            )
+        };
+        assert!(parse_postmortem(bad(250, 900).as_bytes()).is_err());
+        assert!(parse_postmortem(bad(2000, 10).as_bytes()).is_err());
+        assert!(parse_postmortem(bad(250, 100).as_bytes()).is_ok());
+    }
+
     #[cfg(feature = "synth")]
     mod with_synth {
         use super::*;
         use crate::analysis::analyze;
-        use crate::synth::{generate, SynthConfig, SynthIncident};
+        use crate::analysis::ServiceStatus;
+        use crate::synth::{generate, Scenario, SynthConfig, SynthIncident};
         use crate::wording::WordingStatus;
 
         fn setup() -> (SynthIncident, Report) {
@@ -491,9 +764,22 @@ mod tests {
                     tolerance_per_mille: 20,
                 },
                 Check::Onset {
-                    service: root,
+                    service: root.clone(),
                     at_unix_secs: inc.truth.onset.secs(),
                     tolerance_secs: 10,
+                },
+                Check::FaultSite {
+                    service: root.clone(),
+                },
+                Check::SiteCause {
+                    service: root.clone(),
+                    change_id: inc.truth.change_id.clone(),
+                },
+                Check::StepRise {
+                    service: root,
+                    change_id: inc.truth.change_id.clone(),
+                    per_mille: 400,
+                    tolerance_per_mille: 60,
                 },
             ]
         }
@@ -584,6 +870,276 @@ mod tests {
 
         fn svc(name: &str) -> ServiceId {
             ServiceId::new(name)
+        }
+
+        fn scenario_setup(seed: u64, scenario: Scenario) -> (SynthIncident, Report) {
+            let inc = generate(&SynthConfig {
+                seed,
+                services: 10,
+                buckets: 100,
+                fault_bucket: 40,
+                requests_per_bucket: 100,
+                scenario,
+                noise_pm: 0,
+            })
+            .expect("valid");
+            let report = analyze(&inc.bundle, &[]);
+            (inc, report)
+        }
+
+        #[test]
+        fn a_fault_site_is_supported_and_a_victim_or_a_healthy_service_is_not() {
+            let (inc, report) = setup();
+            let root = inc.truth.root_service.clone();
+            assert_eq!(
+                one(&report, Check::FaultSite { service: root }).status,
+                Status::Supported
+            );
+            // Find a seed where some service is a victim (anomalous with an anomalous callee).
+            let (inc, report) = (0..20)
+                .map(|seed| scenario_setup(seed, Scenario::Single))
+                .find(|(_, r)| {
+                    r.services
+                        .iter()
+                        .any(|s| s.status == ServiceStatus::Anomalous && !s.is_root_candidate)
+                })
+                .expect("some seed has a victim");
+            let victim = report
+                .services
+                .iter()
+                .find(|s| s.status == ServiceStatus::Anomalous && !s.is_root_candidate)
+                .map(|s| s.service.clone())
+                .expect("a victim");
+            let r = one(&report, Check::FaultSite { service: victim });
+            assert_eq!(r.status, Status::Contradicted);
+            assert!(r.detail.contains("callees broke too"), "{}", r.detail);
+            let healthy = report
+                .services
+                .iter()
+                .find(|s| s.status == ServiceStatus::Healthy)
+                .map(|s| s.service.clone())
+                .expect("a healthy service");
+            assert_eq!(
+                one(&report, Check::FaultSite { service: healthy }).status,
+                Status::Contradicted
+            );
+            assert_eq!(
+                one(
+                    &report,
+                    Check::FaultSite {
+                        service: svc("no-such-service")
+                    }
+                )
+                .status,
+                Status::Unverifiable
+            );
+            drop(inc);
+        }
+
+        #[test]
+        fn two_independent_culprits_can_both_be_claimed_with_their_own_cause() {
+            let (inc, report) = scenario_setup(5, Scenario::TwoSites);
+            for site in &inc.truth.sites {
+                let fault = one(
+                    &report,
+                    Check::FaultSite {
+                        service: site.service.clone(),
+                    },
+                );
+                assert_eq!(fault.status, Status::Supported, "{}", fault.detail);
+                let cause = one(
+                    &report,
+                    Check::SiteCause {
+                        service: site.service.clone(),
+                        change_id: site.steps[0].change.clone(),
+                    },
+                );
+                assert_eq!(cause.status, Status::Supported, "{}", cause.detail);
+            }
+            // The first site's change is not a suspect for the second site.
+            let cross = one(
+                &report,
+                Check::SiteCause {
+                    service: inc.truth.sites[1].service.clone(),
+                    change_id: inc.truth.sites[0].steps[0].change.clone(),
+                },
+            );
+            assert_eq!(cross.status, Status::Contradicted);
+            assert!(
+                cross.detail.contains("not a suspect for this service"),
+                "{}",
+                cross.detail
+            );
+            // root_cause keeps its old meaning: exactly one service is "the" root.
+            let both: Vec<Status> = inc
+                .truth
+                .sites
+                .iter()
+                .map(|s| {
+                    one(
+                        &report,
+                        Check::RootCause {
+                            service: s.service.clone(),
+                        },
+                    )
+                    .status
+                })
+                .collect();
+            assert_eq!(both.iter().filter(|s| **s == Status::Supported).count(), 1);
+        }
+
+        #[test]
+        fn a_site_cause_about_a_victim_an_unknown_change_or_a_decoy_is_not_supported() {
+            let (inc, report) = setup();
+            let root = inc.truth.root_service.clone();
+            let decoy = report
+                .unranked
+                .first()
+                .map(|u| u.change.clone())
+                .expect("there are decoys");
+            let r = one(
+                &report,
+                Check::SiteCause {
+                    service: root.clone(),
+                    change_id: decoy,
+                },
+            );
+            assert_eq!(r.status, Status::Contradicted);
+            let r = one(
+                &report,
+                Check::SiteCause {
+                    service: root.clone(),
+                    change_id: ChangeId::new("chg-999"),
+                },
+            );
+            assert_eq!(r.status, Status::Unverifiable);
+            let gateway = one(
+                &report,
+                Check::SiteCause {
+                    service: svc("gateway"),
+                    change_id: inc.truth.change_id.clone(),
+                },
+            );
+            assert_eq!(gateway.status, Status::Contradicted);
+            assert!(
+                gateway.detail.contains("not a fault site"),
+                "{}",
+                gateway.detail
+            );
+        }
+
+        #[test]
+        fn a_step_rise_is_checked_against_the_measured_step() {
+            let (inc, report) = scenario_setup(7, Scenario::Stepwise);
+            let site = &inc.truth.sites[0];
+            let (c1, c2) = (site.steps[0].change.clone(), site.steps[1].change.clone());
+            let claim = |change: &ChangeId, per_mille: u64, tolerance: u64| {
+                one(
+                    &report,
+                    Check::StepRise {
+                        service: site.service.clone(),
+                        change_id: change.clone(),
+                        per_mille,
+                        tolerance_per_mille: tolerance,
+                    },
+                )
+            };
+            assert_eq!(claim(&c1, 250, 60).status, Status::Supported);
+            assert_eq!(claim(&c2, 150, 60).status, Status::Supported);
+            // Swapped numbers are contradicted, with the real ones in the detail.
+            let swapped = claim(&c2, 250, 20);
+            assert_eq!(swapped.status, Status::Contradicted);
+            assert!(
+                swapped.detail.contains("not a rise of 25.0%"),
+                "{}",
+                swapped.detail
+            );
+            assert_eq!(claim(&c1, 400, 20).status, Status::Contradicted);
+            // A change that explains no step.
+            let decoy = report
+                .unranked
+                .iter()
+                .find(|u| u.reason == crate::analysis::UnrankedReason::NoMatchingService)
+                .map(|u| u.change.clone())
+                .expect("a decoy");
+            let none = claim(&decoy, 250, 60);
+            assert_eq!(none.status, Status::Contradicted);
+            assert!(none.detail.contains("No step"), "{}", none.detail);
+            assert_eq!(
+                claim(&ChangeId::new("chg-999"), 250, 60).status,
+                Status::Unverifiable
+            );
+            let not_a_site = one(
+                &report,
+                Check::StepRise {
+                    service: svc("gateway"),
+                    change_id: c1.clone(),
+                    per_mille: 250,
+                    tolerance_per_mille: 60,
+                },
+            );
+            assert_eq!(not_a_site.status, Status::Unverifiable);
+        }
+
+        #[test]
+        fn the_wording_of_the_new_claims_is_checked_apart_from_the_verdict() {
+            let (inc, report) = scenario_setup(7, Scenario::Stepwise);
+            let site = &inc.truth.sites[0];
+            let name = site.service.as_str().to_owned();
+            let (c1, c2) = (site.steps[0].change.clone(), site.steps[1].change.clone());
+            let step = Check::StepRise {
+                service: site.service.clone(),
+                change_id: c1.clone(),
+                per_mille: 250,
+                tolerance_per_mille: 60,
+            };
+            let honest = one_with_text(
+                &report,
+                &format!("{name} rose by 25% after {}.", c1.as_str()),
+                step.clone(),
+            );
+            assert_eq!(
+                (honest.status, honest.wording.status),
+                (Status::Supported, WordingStatus::Matches)
+            );
+            let lie = one_with_text(
+                &report,
+                &format!("{name} rose by 4% after {}.", c1.as_str()),
+                step,
+            );
+            assert_eq!(
+                (lie.status, lie.wording.status),
+                (Status::Supported, WordingStatus::Mismatch)
+            );
+
+            let cause = Check::SiteCause {
+                service: site.service.clone(),
+                change_id: c1.clone(),
+            };
+            let wrong_change = one_with_text(
+                &report,
+                &format!("{name} broke because of {}.", c2.as_str()),
+                cause.clone(),
+            );
+            assert_eq!(
+                (wrong_change.status, wrong_change.wording.status),
+                (Status::Supported, WordingStatus::Mismatch)
+            );
+            let wrong_service = one_with_text(
+                &report,
+                &format!("gateway broke because of {}.", c1.as_str()),
+                cause,
+            );
+            assert_eq!(wrong_service.wording.status, WordingStatus::Mismatch);
+
+            let fault = Check::FaultSite {
+                service: site.service.clone(),
+            };
+            let lie = one_with_text(&report, "The gateway broke by itself.", fault);
+            assert_eq!(
+                (lie.status, lie.wording.status),
+                (Status::Supported, WordingStatus::Mismatch)
+            );
         }
 
         #[test]

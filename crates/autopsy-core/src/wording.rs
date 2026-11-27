@@ -294,44 +294,32 @@ pub fn mentions(text: &str, name: &str) -> bool {
 /// that names a different change than its check can be flagged.
 pub fn check_wording(text: &str, check: &Check, known_changes: &[&ChangeId]) -> Wording {
     match check {
-        Check::RootCause { service } => {
+        Check::RootCause { service } | Check::FaultSite { service } => {
             if mentions(text, service.as_str()) {
                 matches(format!("The sentence names {}.", service.as_str()))
             } else {
                 mismatch(missing_service(service.as_str()))
             }
         }
+        Check::SiteCause { service, change_id } => {
+            if !mentions(text, service.as_str()) {
+                return mismatch(missing_service(service.as_str()));
+            }
+            check_top_change(text, change_id, known_changes)
+        }
+        Check::StepRise {
+            service,
+            per_mille,
+            tolerance_per_mille,
+            ..
+        } => compare_percents(text, service.as_str(), *per_mille, *tolerance_per_mille),
         Check::TopChange { change_id } => check_top_change(text, change_id, known_changes),
         Check::ErrorRate {
             service,
             per_mille,
             tolerance_per_mille,
             ..
-        } => {
-            if !mentions(text, service.as_str()) {
-                return mismatch(missing_service(service.as_str()));
-            }
-            let found = scan(text).percents;
-            if found.is_empty() {
-                return not_checked("The sentence gives no percentage to compare.");
-            }
-            let agrees = found
-                .iter()
-                .any(|p| percent_matches(*p, *per_mille, *tolerance_per_mille));
-            if agrees {
-                matches(format!(
-                    "The sentence names {} and its percentage agrees with the check.",
-                    service.as_str()
-                ))
-            } else {
-                mismatch(format!(
-                    "The sentence says {} but this claim checks {} (tolerance {}).",
-                    describe_percents(&found),
-                    percent(*per_mille),
-                    percent(*tolerance_per_mille)
-                ))
-            }
-        }
+        } => compare_percents(text, service.as_str(), *per_mille, *tolerance_per_mille),
         Check::Onset {
             service,
             at_unix_secs,
@@ -366,6 +354,38 @@ pub fn check_wording(text: &str, check: &Check, known_changes: &[&ChangeId]) -> 
                 ))
             }
         }
+    }
+}
+
+/// The sentence must name the service, and at least one of its percentages
+/// must agree with the claimed one. Used for error rates and for step rises.
+fn compare_percents(
+    text: &str,
+    service: &str,
+    per_mille: u64,
+    tolerance_per_mille: u64,
+) -> Wording {
+    if !mentions(text, service) {
+        return mismatch(missing_service(service));
+    }
+    let found = scan(text).percents;
+    if found.is_empty() {
+        return not_checked("The sentence gives no percentage to compare.");
+    }
+    let agrees = found
+        .iter()
+        .any(|p| percent_matches(*p, per_mille, tolerance_per_mille));
+    if agrees {
+        matches(format!(
+            "The sentence names {service} and its percentage agrees with the check."
+        ))
+    } else {
+        mismatch(format!(
+            "The sentence says {} but this claim checks {} (tolerance {}).",
+            describe_percents(&found),
+            percent(per_mille),
+            percent(tolerance_per_mille)
+        ))
     }
 }
 

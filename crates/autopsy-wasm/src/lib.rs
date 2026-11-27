@@ -159,6 +159,28 @@ mod tests {
     }
 
     #[test]
+    fn the_site_claims_and_the_sites_cross_the_boundary_as_json() {
+        let report: serde_json::Value =
+            serde_json::from_str(&analyze_inner(&sample(), "").expect("works")).expect("json");
+        // The new report fields are in the JSON.
+        assert_eq!(report["sites"].as_array().map(Vec::len), Some(1));
+        assert!(report["sites"][0]["steps"].is_array());
+        assert!(report["ranking"][0]["explains"].is_array());
+        let root = report["sites"][0]["service"].as_str().expect("service");
+        let top = report["ranking"][0]["change"].as_str().expect("id");
+        let pm = format!(
+            r#"{{"title":"t","claims":[
+                {{"text":"{root} broke.","check":{{"type":"fault_site","service":"{root}"}}}},
+                {{"text":"{top} did it to {root}.","check":{{"type":"site_cause","service":"{root}","change_id":"{top}"}}}}]}}"#
+        );
+        let out: serde_json::Value =
+            serde_json::from_str(&check_inner(&sample(), &pm, "").expect("works")).expect("json");
+        assert_eq!(out[0]["status"], "supported");
+        assert_eq!(out[1]["status"], "supported");
+        assert_eq!(out[1]["wording"]["status"], "matches");
+    }
+
+    #[test]
     fn a_wrong_sentence_shows_up_as_a_wording_mismatch() {
         let report: serde_json::Value =
             serde_json::from_str(&analyze_inner(&sample(), "").expect("works")).expect("json");
