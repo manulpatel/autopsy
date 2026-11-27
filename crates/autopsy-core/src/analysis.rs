@@ -30,6 +30,7 @@ use crate::change::{ChangeId, ChangeKind, TraceId};
 use crate::histogram::Permille;
 use crate::ids::ServiceId;
 use crate::red::RedStats;
+use crate::steps::{find_steps, Bucket, MAX_STEPS_PER_SITE, MIN_STEP_PM};
 use crate::time::{BucketTs, BUCKET_SECS};
 
 // ----- tuning knobs (one place, each explained) -----
@@ -56,6 +57,8 @@ pub const MAX_EXAMPLE_TRACES: usize = 3;
 pub const MAX_FAULT_SITES: usize = 16;
 /// Most suspects listed for one site.
 pub const MAX_SUSPECTS_PER_SITE: usize = 20;
+/// A step is explained by changes on its service up to this long before it.
+pub const STEP_WINDOW_SECS: i64 = 120;
 
 // ----- the report -----
 
@@ -155,6 +158,24 @@ pub struct SiteSuspect {
     pub score: u32,
 }
 
+/// A lasting jump (or drop) in a fault site's error rate.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Step {
+    /// First bucket of the step. The first step of a site starts at its onset.
+    pub at: BucketTs,
+    /// The error rate (per mille) before the step (for the first step: the
+    /// normal rate before the incident).
+    pub from_per_mille: u64,
+    /// The level (median) of the plateau after the step.
+    pub to_per_mille: u64,
+    /// `to - from`: positive for a rise, negative for a drop.
+    pub rise_per_mille: i64,
+    /// Changes on this service in the `STEP_WINDOW_SECS` before the step. Each
+    /// change explains at most one step (the earliest one it fits). Timing on
+    /// the same service is a hypothesis, not proof.
+    pub explained_by: Vec<ChangeId>,
+}
+
 /// A service that broke on its own (anomalous, with no anomalous callee), with
 /// its own onset and its own list of suspect changes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -163,6 +184,9 @@ pub struct FaultSite {
     /// First bucket of the first anomalous run of this service.
     pub onset: BucketTs,
     pub signal: Signal,
+    /// Lasting jumps in the error rate, in time order. The first is the onset.
+    /// Empty for a latency-only site.
+    pub steps: Vec<Step>,
     /// Best first: score at this site, then change id. At most `MAX_SUSPECTS_PER_SITE`.
     pub suspects: Vec<SiteSuspect>,
 }
@@ -441,10 +465,25 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
             .get(service)
             .and_then(|d| d.signal)
             .unwrap_or(Signal::Errors);
+        let steps = match series.get(service) {
+            Some(buckets) => site_steps(
+                service,
+                *onset,
+                signal,
+                window,
+                baseline_end,
+                buckets,
+                bundle.changes(),
+                &excluded_set,
+                &mut notes,
+            ),
+            None => Vec::new(),
+        };
         sites.push(FaultSite {
             service: (*service).clone(),
             onset: *onset,
             signal,
+            steps,
             suspects,
         });
     }
@@ -459,6 +498,99 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
         sites,
         notes,
     }
+}
+
+/// The steps of one fault site, each linked to the changes that could explain it.
+#[allow(clippy::too_many_arguments)]
+fn site_steps(
+    service: &ServiceId,
+    onset: BucketTs,
+    signal: Signal,
+    window: Window,
+    baseline_end: BucketTs,
+    buckets: &Buckets<'_>,
+    changes: &[crate::change::ChangeEvent],
+    excluded: &BTreeSet<&ChangeId>,
+    notes: &mut Vec<String>,
+) -> Vec<Step> {
+    // Errors and requests of every bucket from the onset to the end of the window.
+    let first = u32::try_from((onset.secs() - window.start.secs()) / BUCKET_SECS).unwrap_or(0);
+    let counts: Vec<Bucket> = (first..window.bucket_count())
+        .map(|i| {
+            buckets
+                .get(&bucket_at(window.start, i))
+                .filter(|stats| stats.count() >= MIN_BUCKET_REQUESTS)
+                .map(|stats| (stats.errors(), stats.count()))
+        })
+        .collect();
+    let baseline = error_pm(&pool(buckets, window.start, baseline_end)).unwrap_or(0);
+    let scan = find_steps(&counts, baseline);
+    let jump = scan
+        .steps
+        .first()
+        .map(|s| s.to_pm.saturating_sub(s.from_pm));
+    match jump {
+        None => {
+            notes.push(format!(
+                "{}: the buckets after its onset had too little traffic to measure steps.",
+                service.as_str()
+            ));
+            return Vec::new();
+        }
+        Some(j) if j < MIN_STEP_PM => {
+            // Typical for a site flagged by latency: its error rate never jumped.
+            notes.push(format!(
+                "{} shows no jump in its error rate at the onset (signal: {:?}), so no steps are listed.",
+                service.as_str(),
+                signal
+            ));
+            return Vec::new();
+        }
+        Some(_) => {}
+    }
+    if scan.truncated {
+        notes.push(format!(
+            "{} has more than {} steps; only the first {} are listed.",
+            service.as_str(),
+            MAX_STEPS_PER_SITE,
+            MAX_STEPS_PER_SITE
+        ));
+    }
+
+    // Each change explains at most one step: the earliest one whose window holds it.
+    let mut claimed: BTreeSet<&ChangeId> = BTreeSet::new();
+    let mut steps = Vec::new();
+    for raw in &scan.steps {
+        let at = bucket_at(window.start, first + u32::try_from(raw.index).unwrap_or(0));
+        let (lo, hi) = (at.secs() - STEP_WINDOW_SECS, at.secs() + BUCKET_SECS);
+        let mut near: Vec<&crate::change::ChangeEvent> = changes
+            .iter()
+            .filter(|c| c.services.contains(service))
+            .filter(|c| !excluded.contains(&c.id) && !claimed.contains(&c.id))
+            .filter(|c| (lo..=hi).contains(&c.at_unix_secs))
+            .collect();
+        near.sort_by(|a, b| (a.at_unix_secs, &a.id).cmp(&(b.at_unix_secs, &b.id)));
+        for c in &near {
+            claimed.insert(&c.id);
+        }
+        if near.is_empty() && !steps.is_empty() {
+            notes.push(format!(
+                "{}: the step at unix {} has no change on that service in the {} seconds before it.",
+                service.as_str(),
+                at.secs(),
+                STEP_WINDOW_SECS
+            ));
+        }
+        steps.push(Step {
+            at,
+            from_per_mille: raw.from_pm,
+            to_per_mille: raw.to_pm,
+            rise_per_mille: i64::try_from(raw.to_pm).unwrap_or(0)
+                - i64::try_from(raw.from_pm).unwrap_or(0),
+            explained_by: near.iter().map(|c| c.id.clone()).collect(),
+        });
+    }
+    steps
 }
 
 /// Detect the onset for one service.
@@ -1060,6 +1192,232 @@ mod tests {
                     }
                     // M1: the same bundle always gives the same report.
                     prop_assert_eq!(&report, &analyze(&inc.bundle, &[]));
+                }
+            }
+        }
+
+        // ----- steps and attribution (spec 07, task 10.4) -----
+
+        /// The part of an incident before its onset: nothing is wrong in it.
+        fn healthy_part(inc: &SynthIncident) -> Bundle {
+            let window = Window {
+                start: inc.bundle.window().start,
+                end: inc.truth.onset,
+            };
+            let series = inc
+                .bundle
+                .series()
+                .iter()
+                .filter(|e| e.bucket < inc.truth.onset)
+                .cloned()
+                .collect();
+            Bundle::new(window, series, vec![], vec![], vec![]).expect("valid")
+        }
+
+        // The jump threshold (`MIN_ERROR_JUMP_PM`) was caught by NO test until
+        // now, because clean data never sits between 100 and 150 points above
+        // normal. Isolated blips of 11 points do: three in a row are rare, but
+        // with a looser threshold they happen in about one bundle in seven.
+        #[test]
+        fn isolated_blips_do_not_make_an_incident() {
+            let mut false_incidents = Vec::new();
+            for seed in 0..100 {
+                let inc = incident(&SynthConfig {
+                    seed,
+                    services: 10,
+                    buckets: 100,
+                    fault_bucket: 40,
+                    requests_per_bucket: 100,
+                    scenario: Scenario::Single,
+                    noise_pm: 110,
+                });
+                if analyze(&healthy_part(&inc), &[]).incident_onset.is_some() {
+                    false_incidents.push(seed);
+                }
+            }
+            assert!(
+                false_incidents.is_empty(),
+                "false incidents for seeds {false_incidents:?}"
+            );
+        }
+
+        #[test]
+        fn a_single_fault_is_one_step_explained_by_its_change() {
+            for seed in 0..40 {
+                let inc = incident(&SynthConfig {
+                    seed,
+                    ..SynthConfig::default()
+                });
+                let report = analyze(&inc.bundle, &[]);
+                assert_eq!(report.sites.len(), 1, "seed {seed}");
+                let steps = &report.sites[0].steps;
+                assert_eq!(steps.len(), 1, "seed {seed}: {steps:?}");
+                assert_eq!(steps[0].at, report.sites[0].onset);
+                assert!(
+                    (300..=460).contains(&steps[0].rise_per_mille),
+                    "seed {seed}: {}",
+                    steps[0].rise_per_mille
+                );
+                assert_eq!(
+                    steps[0].explained_by,
+                    vec![inc.truth.change_id.clone()],
+                    "seed {seed}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_stepwise_fault_is_two_steps_each_explained_by_its_own_change() {
+            for seed in 0..40 {
+                let inc = scenario_incident(seed, Scenario::Stepwise);
+                let report = analyze(&inc.bundle, &[]);
+                assert_eq!(report.sites.len(), 1, "seed {seed}");
+                let steps = &report.sites[0].steps;
+                let key = &inc.truth.sites[0].steps;
+                assert_eq!(steps.len(), 2, "seed {seed}: {steps:?}");
+                assert_eq!(steps[0].at, key[0].at, "seed {seed}");
+                // The second step is found within three buckets of where it really is.
+                let late = steps[1].at.secs() - key[1].at.secs();
+                assert!((-30..=30).contains(&late), "seed {seed}: {late} s off");
+                assert!(
+                    (190..=330).contains(&steps[0].rise_per_mille),
+                    "seed {seed}: {steps:?}"
+                );
+                assert!(
+                    (90..=230).contains(&steps[1].rise_per_mille),
+                    "seed {seed}: {steps:?}"
+                );
+                assert_eq!(steps[1].from_per_mille, steps[0].to_per_mille);
+                assert_eq!(
+                    steps[0].explained_by,
+                    vec![key[0].change.clone()],
+                    "seed {seed}"
+                );
+                assert_eq!(
+                    steps[1].explained_by,
+                    vec![key[1].change.clone()],
+                    "seed {seed}"
+                );
+            }
+        }
+
+        #[test]
+        fn each_site_of_two_has_one_step_explained_by_its_change() {
+            for seed in 0..40 {
+                for scenario in [Scenario::TwoSites, Scenario::SharedChange] {
+                    let inc = scenario_incident(seed, scenario);
+                    let report = analyze(&inc.bundle, &[]);
+                    for (site, key) in report.sites.iter().zip(&inc.truth.sites) {
+                        assert_eq!(
+                            site.steps.len(),
+                            1,
+                            "{scenario:?} seed {seed}: {:?}",
+                            site.steps
+                        );
+                        assert_eq!(
+                            site.steps[0].explained_by,
+                            vec![key.steps[0].change.clone()],
+                            "{scenario:?} seed {seed}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_ruled_out_change_no_longer_explains_a_step() {
+            let inc = scenario_incident(2, Scenario::Stepwise);
+            let first = inc.truth.sites[0].steps[0].change.clone();
+            let report = analyze(&inc.bundle, std::slice::from_ref(&first));
+            assert!(report.sites[0].steps[0].explained_by.is_empty());
+            assert_eq!(
+                report.sites[0].steps[1].explained_by,
+                vec![inc.truth.sites[0].steps[1].change.clone()]
+            );
+        }
+
+        // A site flagged by latency alone has no error jump, so no steps.
+        #[test]
+        fn a_latency_only_site_has_no_steps_and_says_why() {
+            let start = BucketTs::from_unix_secs(1_700_000_000);
+            let window = Window {
+                start,
+                end: bucket_at(start, 20),
+            };
+            let series = (0..20_u32)
+                .map(|b| {
+                    let mut stats = RedStats::new();
+                    for _ in 0..20 {
+                        stats.record(if b < 10 { 1_000 } else { 3_000 }, false);
+                    }
+                    SeriesEntry {
+                        service: ServiceId::new("slow"),
+                        bucket: bucket_at(start, b),
+                        stats,
+                    }
+                })
+                .collect();
+            let bundle = Bundle::new(window, series, vec![], vec![], vec![]).expect("valid");
+            let report = analyze(&bundle, &[]);
+            assert_eq!(report.sites.len(), 1);
+            assert_eq!(report.sites[0].signal, Signal::Latency);
+            assert!(report.sites[0].steps.is_empty());
+            assert!(
+                report
+                    .notes
+                    .iter()
+                    .any(|n| n.contains("no jump in its error rate")),
+                "{:?}",
+                report.notes
+            );
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(40))]
+
+            // M3 + M4: steps are ordered; the first is the onset; every change
+            // explains at most one step and only on its own service, inside the window.
+            #[test]
+            fn steps_and_their_explanations_are_consistent(
+                seed in any::<u64>(),
+                which in 0_usize..4,
+                noisy in any::<bool>(),
+            ) {
+                let scenario = [Scenario::Single, Scenario::TwoSites, Scenario::Stepwise, Scenario::SharedChange][which];
+                let cfg = SynthConfig {
+                    seed,
+                    services: 10,
+                    buckets: 100,
+                    fault_bucket: 40,
+                    requests_per_bucket: 100,
+                    scenario,
+                    noise_pm: if noisy { 110 } else { 0 },
+                };
+                if let Ok(inc) = generate(&cfg) {
+                    let report = analyze(&inc.bundle, &[]);
+                    for site in &report.sites {
+                        prop_assert!(site.steps.len() <= crate::steps::MAX_STEPS_PER_SITE);
+                        if let Some(first) = site.steps.first() {
+                            prop_assert_eq!(first.at, site.onset);
+                        }
+                        prop_assert!(site.steps.windows(2).all(|w| w[0].at.secs() + 3 * BUCKET_SECS <= w[1].at.secs()));
+                        let mut seen = std::collections::BTreeSet::new();
+                        for step in &site.steps {
+                            prop_assert_eq!(
+                                step.rise_per_mille,
+                                i64::try_from(step.to_per_mille).unwrap_or(0) - i64::try_from(step.from_per_mille).unwrap_or(0)
+                            );
+                            for id in &step.explained_by {
+                                prop_assert!(seen.insert(id.clone()), "{} explains two steps", id.as_str());
+                                let change = inc.bundle.changes().iter().find(|c| &c.id == id);
+                                prop_assert!(change.is_some());
+                                let change = change.expect("checked above");
+                                prop_assert!(change.services.contains(&site.service));
+                                let (lo, hi) = (step.at.secs() - STEP_WINDOW_SECS, step.at.secs() + BUCKET_SECS);
+                                prop_assert!((lo..=hi).contains(&change.at_unix_secs));
+                            }
+                        }
+                    }
                 }
             }
         }

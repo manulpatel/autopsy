@@ -134,6 +134,21 @@ fn print_report(report: &Report) {
                 site.onset.secs(),
                 site.signal
             );
+            for step in &site.steps {
+                let who: Vec<&str> = step.explained_by.iter().map(|c| c.as_str()).collect();
+                println!(
+                    "      step at unix {}: {} -> {} per mille ({:+}), explained by {}",
+                    step.at.secs(),
+                    step.from_per_mille,
+                    step.to_per_mille,
+                    step.rise_per_mille,
+                    if who.is_empty() {
+                        "nothing".to_owned()
+                    } else {
+                        who.join(", ")
+                    }
+                );
+            }
             for s in &site.suspects {
                 println!(
                     "      {:<7} score {:>4}/1000  {:>4}s before its onset  {}",

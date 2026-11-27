@@ -18,6 +18,7 @@ pub mod error;
 pub mod histogram;
 pub mod ids;
 pub mod red;
+pub mod steps;
 #[cfg(feature = "synth")]
 pub mod synth;
 pub mod time;
