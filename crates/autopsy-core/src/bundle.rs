@@ -248,7 +248,11 @@ fn check_window(window: &Window) -> Result<(), ValidationError> {
     Ok(())
 }
 
-fn check_count(what: &'static str, count: usize, max: usize) -> Result<(), ValidationError> {
+pub(crate) fn check_count(
+    what: &'static str,
+    count: usize,
+    max: usize,
+) -> Result<(), ValidationError> {
     if count > max {
         Err(ValidationError::TooMany { what, count, max })
     } else {
@@ -270,7 +274,7 @@ fn check_bucket(
     Ok(())
 }
 
-fn check_name(name: &ServiceId) -> Result<(), ValidationError> {
+pub(crate) fn check_name(name: &ServiceId) -> Result<(), ValidationError> {
     if name.as_str().len() > MAX_NAME_BYTES {
         Err(ValidationError::TooLong {
             what: "service name",
@@ -291,35 +295,10 @@ fn check_changes(changes: &mut [ChangeEvent]) -> Result<(), ValidationError> {
         if !seen_ids.insert(change.id.clone()) {
             return Err(ValidationError::DuplicateChangeId);
         }
-        if change.id.as_str().len() > MAX_CHANGE_ID_BYTES {
-            return Err(ValidationError::TooLong {
-                what: "change id",
-                max: MAX_CHANGE_ID_BYTES,
-            });
-        }
-        if change.description.len() > MAX_DESCRIPTION_BYTES {
-            return Err(ValidationError::TooLong {
-                what: "change description",
-                max: MAX_DESCRIPTION_BYTES,
-            });
-        }
-        if change.services.is_empty() {
-            return Err(ValidationError::EmptyChangeServices);
-        }
-        check_count(
-            "services per change",
-            change.services.len(),
-            MAX_SERVICES_PER_CHANGE,
-        )?;
-        for service in &change.services {
-            check_name(service)?;
-        }
+        // Per-change rules (lengths, services). Shared with the recorder's
+        // `POST /changes`, so a bad change is refused when it arrives.
+        change.validate()?;
         change.services.sort();
-        if change.services.windows(2).any(|w| w[0] == w[1]) {
-            return Err(ValidationError::Duplicate {
-                what: "change service",
-            });
-        }
     }
     check_reverts(changes)?;
     // Ids are unique, so (time, id) is a total order: the result is deterministic.

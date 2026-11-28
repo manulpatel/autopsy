@@ -116,6 +116,11 @@ impl LogHistogram {
         self.total = self.total.saturating_add(other.total);
     }
 
+    /// Every non-empty range as `(bucket index, how many values)`, smallest
+    /// range first. Use `bucket_bounds` to turn an index into a value range.
+    pub fn buckets(&self) -> impl Iterator<Item = (u16, u64)> + '_ {
+        self.counts.iter().map(|(&index, &n)| (index, n))
+    }
     /// Total number of recorded values.
     pub fn count(&self) -> u64 {
         self.total

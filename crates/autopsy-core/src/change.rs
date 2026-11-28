@@ -1,6 +1,12 @@
 //! Change events (the suspects) and trace ids (the evidence).
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
+
+use crate::bundle::{
+    check_count, check_name, MAX_CHANGE_ID_BYTES, MAX_DESCRIPTION_BYTES, MAX_SERVICES_PER_CHANGE,
+};
 
 use crate::error::ValidationError;
 use crate::ids::ServiceId;
@@ -55,6 +61,49 @@ pub struct ChangeEvent {
     pub reverts: Option<ChangeId>,
 }
 
+impl ChangeEvent {
+    /// Check the rules that concern this one change alone: text lengths,
+    /// 1 to 16 distinct services, each name short enough.
+    ///
+    /// Rules that need the other changes (unique ids, `reverts` targets) stay
+    /// with whoever holds the list: `Bundle::new` and the recorder.
+    /// `Bundle::new` calls this for every change, so the recorder can refuse a
+    /// bad change when it arrives instead of failing at export time.
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        if self.id.as_str().len() > MAX_CHANGE_ID_BYTES {
+            return Err(ValidationError::TooLong {
+                what: "change id",
+                max: MAX_CHANGE_ID_BYTES,
+            });
+        }
+        if self.description.len() > MAX_DESCRIPTION_BYTES {
+            return Err(ValidationError::TooLong {
+                what: "change description",
+                max: MAX_DESCRIPTION_BYTES,
+            });
+        }
+        if self.services.is_empty() {
+            return Err(ValidationError::EmptyChangeServices);
+        }
+        check_count(
+            "services per change",
+            self.services.len(),
+            MAX_SERVICES_PER_CHANGE,
+        )?;
+        for service in &self.services {
+            check_name(service)?;
+        }
+        // A set drops equal names, so a shorter set means a repeat. This does
+        // not need the list sorted, unlike the old neighbour comparison.
+        let distinct: BTreeSet<&ServiceId> = self.services.iter().collect();
+        if distinct.len() != self.services.len() {
+            return Err(ValidationError::Duplicate {
+                what: "change service",
+            });
+        }
+        Ok(())
+    }
+}
 /// A trace id: exactly 32 lowercase hexadecimal characters.
 ///
 /// OTLP carries trace ids as 16 raw bytes; as text that is 32 hex digits. We
@@ -100,6 +149,51 @@ impl From<TraceId> for String {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn sample_change() -> ChangeEvent {
+        ChangeEvent {
+            id: ChangeId::new("chg-1"),
+            at_unix_secs: 1,
+            services: vec![ServiceId::new("a"), ServiceId::new("b")],
+            kind: ChangeKind::Deploy,
+            description: "x".to_owned(),
+            reverts: None,
+        }
+    }
+
+    #[test]
+    fn validate_accepts_a_good_change_and_names_each_broken_rule() {
+        assert_eq!(sample_change().validate(), Ok(()));
+        let mut empty = sample_change();
+        empty.services.clear();
+        assert_eq!(empty.validate(), Err(ValidationError::EmptyChangeServices));
+        let mut repeated = sample_change();
+        repeated.services = vec![
+            ServiceId::new("b"),
+            ServiceId::new("a"),
+            ServiceId::new("b"),
+        ];
+        assert_eq!(
+            repeated.validate(),
+            Err(ValidationError::Duplicate {
+                what: "change service"
+            })
+        );
+        let mut long = sample_change();
+        long.description = "x".repeat(MAX_DESCRIPTION_BYTES + 1);
+        assert!(matches!(
+            long.validate(),
+            Err(ValidationError::TooLong { .. })
+        ));
+        let mut many = sample_change();
+        many.services = (0..=MAX_SERVICES_PER_CHANGE)
+            .map(|i| ServiceId::new(format!("s{i}")))
+            .collect();
+        assert!(matches!(
+            many.validate(),
+            Err(ValidationError::TooMany { .. })
+        ));
+    }
 
     #[test]
     fn parses_32_lowercase_hex_digits() {

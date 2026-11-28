@@ -17,9 +17,10 @@ engine, running in your browser as WebAssembly, check every claim.
 - **More claim kinds**: `fault_site`, `site_cause`, `step_rise` and `recovered_after_revert`, checked the same way as the older ones.
 - **Fake-incident generator** with a known cause and decoys, used to test the engine. Scenarios: `single`, `two-sites`, `stepwise`, `shared-change`, `reverted-full`, `reverted-partial`, `complex`.
 - `autopsy-recorder analyze` command-line tool.
+- **Recorder** (`autopsy-recorder record`): an OTLP/HTTP receiver with a bounded queue (a full queue answers 503 with `Retry-After`), an aggregator that builds 10-second RED statistics per service and call edge, `POST /changes` for flag flips and deploys, `GET /status`, and a Ctrl-C export to a `.autopsy` file. Tested with property tests and an end-to-end replay of synthetic incidents over a real socket. How it works, with flowcharts: `docs/RECEIVER.md`.
 
 ## Not built yet
-- OTLP receiver that records real OpenTelemetry Demo traffic (spec 05: requirements and design written in `.kiro/specs/05-otlp-receiver/`, code not started).
+- A recording of the real OpenTelemetry Demo (the receiver is built and tested on synthetic replays only; it has not seen real collector traffic yet).
 - MCP server so Kiro writes the postmortem itself.
 - Deploy to GitHub Pages has not been run yet.
 - Sample incidents are synthetic; thresholds are not yet tuned on real recordings.
@@ -44,6 +45,10 @@ cargo run -p autopsy-core --features synth --example synth -- --seed 7 \
 cargo run -p autopsy-core --features synth --example synth -- --seed 4 --services 10 \
     --buckets 100 --fault-bucket 40 --scenario two-sites --out two.autopsy [--noise 130]
 
+# Record: start the receiver, send it a synthetic incident, stop it with Ctrl-C, analyze the file
+cargo run -p autopsy-recorder -- record --out incident.autopsy
+cargo run -p autopsy-recorder --example replay_synth -- --scenario complex   # other terminal
+cargo run -p autopsy-recorder -- analyze incident.autopsy
 # The browser viewer (needs the wasm-bindgen CLI; the script prints which version)
 ./scripts/build-wasm.sh
 cd web && npm install && npm start
@@ -54,11 +59,12 @@ cd web && npm install && npm start
 |---|---|
 | `crates/autopsy-core` | Pure Rust: model, histogram, bundle codec, `analysis.rs`, `claims.rs`, `synth.rs` (feature) |
 | `crates/autopsy-wasm` | Thin browser wrapper (wasm-bindgen) |
-| `crates/autopsy-recorder` | Command-line tool; OTLP receiver comes later |
+| `crates/autopsy-recorder` | `record` (OTLP/HTTP receiver, aggregator, export) and `analyze` command-line tool |
 | `web/` | Vite + React + TypeScript static viewer |
 | `scripts/build-wasm.sh` | Rust -> `.wasm` -> JavaScript glue |
 | `scripts/browser-check.mjs` | Drives headless Chrome against the built site and asserts what the page shows |
 | `.kiro/` | Specs, steering, hooks, custom agent (kept in the repo on purpose) |
+| `docs/RECEIVER.md` | The recorder explained: fundamentals, flowcharts, file map, decisions |
 
 ## Honest limits
 Ranking is a hypothesis with evidence, not proof of cause. "Rule out" re-ranks
@@ -77,5 +83,13 @@ Limits of the several-culprit analysis:
 - The thresholds were tuned on synthetic incidents, not on real recordings.
 - Revert evidence can be a coincidence: the service may have recovered for another reason at the same moment. It raises a suspect, it does not prove it.
 
+Limits of the recorder:
+- OTLP over HTTP with protobuf only (JSON senders get 415). Traces only; metrics and logs are not ingested.
+- Only SERVER and CONSUMER spans count. A service that emits only INTERNAL or CLIENT spans is invisible.
+- `200` means queued, not counted. A crash loses what is in the queue and in memory.
+- No authentication. It listens on `127.0.0.1` by default and warns on any other address.
+- The analysis treats the first 100 seconds of the window as normal, so record healthy traffic for at least that long before the incident.
+- Edges need parent span ids. Spans that lose their parent (sampling, broken propagation) give no edge.
+- Tested on synthetic replays. Not yet run against the real OpenTelemetry Demo.
 ## License
 MIT

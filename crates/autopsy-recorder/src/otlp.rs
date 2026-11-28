@@ -1,0 +1,290 @@
+//! From OTLP protobuf bytes to our compact `Observation`s.
+//!
+//! Pure functions of bytes: no sockets, no clock, no tokio. That makes them
+//! easy to test with hand-built messages (see the tests at the bottom).
+//!
+//! Reminder of the shape (spec 05, "Learn first" 3):
+//! `ExportTraceServiceRequest` -> `ResourceSpans` (carries `service.name`)
+//! -> `ScopeSpans` -> `Span`.
+use autopsy_core::ServiceId;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::common::v1::any_value::Value;
+use opentelemetry_proto::tonic::trace::v1::Span;
+use prost::Message;
+
+use crate::aggregate::{Kind, Observation};
+
+/// Name used when a sender gives no `service.name`.
+pub const UNKNOWN_SERVICE: &str = "unknown_service";
+/// Longest accepted service name. Equal to the bundle limit, so an accepted
+/// name can always be exported.
+pub const MAX_SERVICE_NAME_BYTES: usize = 128;
+
+/// OTLP `SpanKind` numbers we care about.
+const KIND_SERVER: i32 = 2;
+const KIND_CONSUMER: i32 = 5;
+/// OTLP `Status.code` for ERROR.
+const STATUS_ERROR: i32 = 2;
+const NANOS_PER_SEC: u64 = 1_000_000_000;
+const NANOS_PER_MICRO: u64 = 1_000;
+
+/// What the conversion threw away or noticed, per batch.
+///
+/// Conservation (property A2): `spans_seen == observations + spans_bad_ids +
+/// spans_name_too_long`. `spans_bad_times` is NOT a drop: such a span is kept
+/// with latency 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConvertCounts {
+    pub spans_seen: u64,
+    pub spans_bad_ids: u64,
+    pub spans_name_too_long: u64,
+    pub spans_bad_times: u64,
+}
+
+/// Turn request bytes into the protobuf structs. `prost` does the parsing.
+pub fn decode_request(bytes: &[u8]) -> Result<ExportTraceServiceRequest, prost::DecodeError> {
+    ExportTraceServiceRequest::decode(bytes)
+}
+
+/// Reduce every span of a request to an `Observation`.
+pub fn to_observations(request: &ExportTraceServiceRequest) -> (Vec<Observation>, ConvertCounts) {
+    let mut observations = Vec::new();
+    let mut counts = ConvertCounts::default();
+    for resource_spans in &request.resource_spans {
+        // One name for the whole ResourceSpans (all its spans share the resource).
+        let name = service_name(
+            resource_spans
+                .resource
+                .as_ref()
+                .map(|r| r.attributes.as_slice()),
+        );
+        for scope_spans in &resource_spans.scope_spans {
+            for span in &scope_spans.spans {
+                counts.spans_seen += 1;
+                if name.len() > MAX_SERVICE_NAME_BYTES {
+                    counts.spans_name_too_long += 1;
+                    continue;
+                }
+                match convert_span(span, &name, &mut counts) {
+                    Some(observation) => observations.push(observation),
+                    None => counts.spans_bad_ids += 1,
+                }
+            }
+        }
+    }
+    (observations, counts)
+}
+
+/// `service.name` from the resource attributes, or `unknown_service`.
+fn service_name(attributes: Option<&[opentelemetry_proto::tonic::common::v1::KeyValue]>) -> String {
+    let found = attributes.and_then(|list| {
+        list.iter().find_map(|kv| {
+            if kv.key != "service.name" {
+                return None;
+            }
+            match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+                Some(Value::StringValue(s)) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            }
+        })
+    });
+    found.unwrap_or_else(|| UNKNOWN_SERVICE.to_owned())
+}
+
+/// `None` means "bad ids, drop it".
+fn convert_span(span: &Span, service: &str, counts: &mut ConvertCounts) -> Option<Observation> {
+    let trace_id = <[u8; 16]>::try_from(span.trace_id.as_slice()).ok()?;
+    let span_id = <[u8; 8]>::try_from(span.span_id.as_slice()).ok()?;
+    // All-zero ids are "invalid" in the OTLP spec: they would glue unrelated
+    // spans together in the parent lookup.
+    if trace_id == [0; 16] || span_id == [0; 8] {
+        return None;
+    }
+    // A parent id of the wrong length is treated as "no parent": the span
+    // itself is fine, only the edge is lost (documented limit 5).
+    let parent_span_id = match <[u8; 8]>::try_from(span.parent_span_id.as_slice()) {
+        Ok(id) if id != [0; 8] => Some(id),
+        _ => None,
+    };
+    let kind = match span.kind {
+        KIND_SERVER => Kind::Server,
+        KIND_CONSUMER => Kind::Consumer,
+        _ => Kind::Other,
+    };
+    // An unset start time (0) or an end before the start gives latency 0.
+    let start = span.start_time_unix_nano;
+    let end = span.end_time_unix_nano;
+    let latency_us = if start == 0 || end < start {
+        counts.spans_bad_times += 1;
+        0
+    } else {
+        (end - start) / NANOS_PER_MICRO
+    };
+    let is_error = span.status.as_ref().is_some_and(|s| s.code == STATUS_ERROR);
+    Some(Observation {
+        service: ServiceId::new(service),
+        kind,
+        trace_id,
+        span_id,
+        parent_span_id,
+        // Bucketing is by END time (R3.6): a slow failing request belongs to
+        // the moment it failed, not to when it started.
+        end_secs: i64::try_from(end / NANOS_PER_SEC).unwrap_or(i64::MAX),
+        latency_us,
+        is_error,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
+    use opentelemetry_proto::tonic::resource::v1::Resource;
+    use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Status};
+
+    use super::*;
+
+    fn attr(key: &str, value: Value) -> KeyValue {
+        KeyValue {
+            key: key.to_owned(),
+            value: Some(AnyValue { value: Some(value) }),
+            ..Default::default()
+        }
+    }
+
+    fn good_span() -> Span {
+        Span {
+            trace_id: vec![1; 16],
+            span_id: vec![2; 8],
+            parent_span_id: vec![3; 8],
+            kind: KIND_SERVER,
+            start_time_unix_nano: 1_700_000_000 * NANOS_PER_SEC,
+            end_time_unix_nano: 1_700_000_000 * NANOS_PER_SEC + 41_000_000,
+            status: Some(Status {
+                code: STATUS_ERROR,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn request(attrs: Vec<KeyValue>, spans: Vec<Span>) -> ExportTraceServiceRequest {
+        ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: Some(Resource {
+                    attributes: attrs,
+                    ..Default::default()
+                }),
+                scope_spans: vec![ScopeSpans {
+                    spans,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn named(name: &str) -> Vec<KeyValue> {
+        vec![attr("service.name", Value::StringValue(name.to_owned()))]
+    }
+
+    #[test]
+    fn a_good_span_becomes_one_observation() {
+        let (obs, counts) = to_observations(&request(named("payment"), vec![good_span()]));
+        assert_eq!(obs.len(), 1);
+        let o = &obs[0];
+        assert_eq!(o.service.as_str(), "payment");
+        assert_eq!(o.kind, Kind::Server);
+        assert_eq!(o.latency_us, 41_000);
+        assert!(o.is_error);
+        assert_eq!(o.end_secs, 1_700_000_000);
+        assert_eq!(o.parent_span_id, Some([3; 8]));
+        assert_eq!(counts.spans_seen, 1);
+    }
+
+    #[test]
+    fn missing_or_empty_service_name_becomes_unknown_service() {
+        let (a, _) = to_observations(&request(vec![], vec![good_span()]));
+        let (b, _) = to_observations(&request(named(""), vec![good_span()]));
+        let (c, _) = to_observations(&request(
+            vec![attr("service.name", Value::IntValue(7))],
+            vec![good_span()],
+        ));
+        for obs in [a, b, c] {
+            assert_eq!(obs[0].service.as_str(), UNKNOWN_SERVICE);
+        }
+    }
+
+    #[test]
+    fn long_service_names_drop_the_span_and_count_it() {
+        let long = "x".repeat(MAX_SERVICE_NAME_BYTES + 1);
+        let (obs, counts) = to_observations(&request(named(&long), vec![good_span()]));
+        assert!(obs.is_empty());
+        assert_eq!(counts.spans_name_too_long, 1);
+        assert_eq!(counts.spans_seen, 1);
+    }
+
+    #[test]
+    fn bad_ids_drop_the_span_and_count_it() {
+        let mut short_trace = good_span();
+        short_trace.trace_id = vec![1; 15];
+        let mut short_span = good_span();
+        short_span.span_id = vec![];
+        let mut zero_trace = good_span();
+        zero_trace.trace_id = vec![0; 16];
+        let (obs, counts) = to_observations(&request(
+            named("a"),
+            vec![short_trace, short_span, zero_trace],
+        ));
+        assert!(obs.is_empty());
+        assert_eq!(counts.spans_bad_ids, 3);
+    }
+
+    #[test]
+    fn end_before_start_keeps_the_span_with_latency_zero() {
+        let mut span = good_span();
+        span.end_time_unix_nano = span.start_time_unix_nano - 1;
+        let (obs, counts) = to_observations(&request(named("a"), vec![span]));
+        assert_eq!(obs[0].latency_us, 0);
+        assert_eq!(counts.spans_bad_times, 1);
+    }
+
+    #[test]
+    fn kinds_and_status_map_as_specified() {
+        let mut client = good_span();
+        client.kind = 3;
+        client.span_id = vec![9; 8];
+        let mut consumer = good_span();
+        consumer.kind = KIND_CONSUMER;
+        consumer.span_id = vec![8; 8];
+        consumer.status = None;
+        let (obs, _) = to_observations(&request(named("a"), vec![client, consumer]));
+        assert_eq!(obs[0].kind, Kind::Other);
+        assert_eq!(obs[1].kind, Kind::Consumer);
+        assert!(!obs[1].is_error);
+    }
+
+    #[test]
+    fn a_root_span_has_no_parent_and_a_bad_parent_length_is_ignored() {
+        let mut root = good_span();
+        root.parent_span_id = vec![];
+        let mut weird = good_span();
+        weird.span_id = vec![7; 8];
+        weird.parent_span_id = vec![1; 3];
+        let (obs, counts) = to_observations(&request(named("a"), vec![root, weird]));
+        assert_eq!(obs[0].parent_span_id, None);
+        assert_eq!(obs[1].parent_span_id, None);
+        assert_eq!(counts.spans_bad_ids, 0);
+    }
+
+    #[test]
+    fn garbage_bytes_do_not_decode() {
+        assert!(decode_request(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).is_err());
+    }
+
+    #[test]
+    fn encoded_requests_round_trip() {
+        let original = request(named("a"), vec![good_span()]);
+        let bytes = original.encode_to_vec();
+        assert_eq!(decode_request(&bytes), Ok(original));
+    }
+}

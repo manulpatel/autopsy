@@ -1,0 +1,457 @@
+//! The HTTP side: handlers, the bounded queue and the aggregator task.
+//!
+//! The one idea to learn here (spec 05, "Learn first" 5 and 6): handlers must
+//! NEVER wait for the aggregator. They hand a batch over with `try_send` on a
+//! bounded channel. If the channel is full they answer 503 and the sender
+//! decides when to retry. That is backpressure.
+//!
+//! Order of checks is cheapest first, so a bad request costs us as little as
+//! possible: method/path (axum) -> content type -> content encoding -> body
+//! size -> gunzip size -> protobuf decode -> convert -> `try_send`.
+use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use autopsy_core::{Bundle, ChangeEvent};
+use axum::body::{to_bytes, Body};
+use axum::extract::State;
+use axum::http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::Router;
+use flate2::read::GzDecoder;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceResponse;
+use prost::Message;
+use serde::Serialize;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+
+use crate::aggregate::{Aggregator, ChangeDraft, ChangeError, Observation, Snapshot};
+use crate::config::{ConfigError, Limits};
+use crate::export::ExportError;
+use crate::otlp::{decode_request, to_observations, ConvertCounts};
+
+const PROTOBUF: &str = "application/x-protobuf";
+const JSON: &str = "application/json";
+/// How long `POST /changes` waits for the aggregator's answer.
+const CHANGE_REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Where the current time comes from. A function, so tests can fix it.
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// The real clock: whole Unix seconds. Only the recorder may read it (core may not).
+pub fn system_clock() -> Clock {
+    Arc::new(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0)
+    })
+}
+
+/// What travels through the bounded channel to the aggregator.
+#[derive(Debug)]
+pub enum Msg {
+    Spans {
+        received_at_secs: i64,
+        spans: Vec<Observation>,
+        converted: ConvertCounts,
+    },
+    Change {
+        received_at_secs: i64,
+        draft: ChangeDraft,
+        reply: oneshot::Sender<Result<ChangeEvent, ChangeError>>,
+    },
+    /// Stop after everything queued before it, and answer with the bundle.
+    Finish {
+        reply: oneshot::Sender<Result<Bundle, ExportError>>,
+    },
+}
+
+/// Request-level counters, bumped by many handlers at once.
+///
+/// `AtomicU64::fetch_add` is safe from many threads without a lock.
+/// `Relaxed` ordering is enough: each counter stands alone, and no other
+/// data is published through it.
+#[derive(Debug, Default)]
+pub struct HandlerCounters {
+    requests: AtomicU64,
+    accepted: AtomicU64,
+    rejected_overload: AtomicU64,
+    rejected_bad_request: AtomicU64,
+    rejected_unsupported: AtomicU64,
+    rejected_too_large: AtomicU64,
+    failed_internal: AtomicU64,
+}
+
+/// A plain copy of `HandlerCounters`, for `/status` and tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct HandlerSnapshot {
+    pub requests: u64,
+    pub accepted: u64,
+    pub rejected_overload: u64,
+    pub rejected_bad_request: u64,
+    pub rejected_unsupported: u64,
+    pub rejected_too_large: u64,
+    pub failed_internal: u64,
+}
+
+impl HandlerCounters {
+    pub fn snapshot(&self) -> HandlerSnapshot {
+        let read = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        HandlerSnapshot {
+            requests: read(&self.requests),
+            accepted: read(&self.accepted),
+            rejected_overload: read(&self.rejected_overload),
+            rejected_bad_request: read(&self.rejected_bad_request),
+            rejected_unsupported: read(&self.rejected_unsupported),
+            rejected_too_large: read(&self.rejected_too_large),
+            failed_internal: read(&self.failed_internal),
+        }
+    }
+}
+
+fn bump(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Everything a handler needs. Cloned per request: cloning a `Sender`, an
+/// `Arc` or a `watch::Receiver` only bumps a reference count.
+#[derive(Clone)]
+pub struct AppState {
+    tx: mpsc::Sender<Msg>,
+    counters: Arc<HandlerCounters>,
+    snapshot: watch::Receiver<Snapshot>,
+    limits: Arc<Limits>,
+    clock: Clock,
+}
+
+impl AppState {
+    pub fn counters(&self) -> HandlerSnapshot {
+        self.counters.snapshot()
+    }
+
+    /// Ask the aggregator to finish and give back the bundle.
+    ///
+    /// Uses a waiting `send`, which is fine here: this runs once, from the
+    /// shutdown code, never inside a request handler. The channel is first
+    /// in, first out, so every batch queued earlier is processed before the
+    /// aggregator sees `Finish`. That is the "drain".
+    pub async fn finish(&self) -> Result<Bundle, ExportError> {
+        let (reply, answer) = oneshot::channel();
+        if self.tx.send(Msg::Finish { reply }).await.is_err() {
+            return Err(ExportError::NothingRecorded);
+        }
+        answer.await.unwrap_or(Err(ExportError::NothingRecorded))
+    }
+}
+
+/// Build the state and the receiving end of the channel, WITHOUT starting
+/// the aggregator task. Tests use this to hold the receiver themselves, which
+/// makes the queue fill up on purpose (the backpressure test).
+pub fn new_state(
+    limits: Limits,
+    clock: Clock,
+) -> Result<
+    (
+        AppState,
+        mpsc::Receiver<Msg>,
+        Aggregator,
+        watch::Sender<Snapshot>,
+    ),
+    ConfigError,
+> {
+    limits.validate()?;
+    // Bounded: this is the whole point of the design. See `try_send` below.
+    let (tx, rx) = mpsc::channel(limits.queue_capacity);
+    let aggregator = Aggregator::new(limits.clone());
+    let (snapshot_tx, snapshot) = watch::channel(aggregator.snapshot());
+    let state = AppState {
+        tx,
+        counters: Arc::new(HandlerCounters::default()),
+        snapshot,
+        limits: Arc::new(limits),
+        clock,
+    };
+    Ok((state, rx, aggregator, snapshot_tx))
+}
+
+/// Start the aggregator task and return the state for `router`.
+pub fn spawn_recorder(
+    limits: Limits,
+    clock: Clock,
+) -> Result<(AppState, JoinHandle<()>), ConfigError> {
+    let (state, rx, aggregator, snapshot_tx) = new_state(limits, clock)?;
+    let task = tokio::spawn(run_aggregator(rx, aggregator, snapshot_tx));
+    Ok((state, task))
+}
+
+/// The only owner of the `Aggregator`. Runs until `Finish` or until every
+/// sender is gone.
+pub async fn run_aggregator(
+    mut rx: mpsc::Receiver<Msg>,
+    mut aggregator: Aggregator,
+    snapshot_tx: watch::Sender<Snapshot>,
+) {
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            Msg::Spans {
+                received_at_secs,
+                spans,
+                converted,
+            } => {
+                aggregator.note_conversion(&converted);
+                aggregator.ingest(received_at_secs, spans);
+            }
+            Msg::Change {
+                received_at_secs,
+                draft,
+                reply,
+            } => {
+                // The handler may have timed out and gone: ignore a failed send.
+                let _ = reply.send(aggregator.add_change(received_at_secs, draft));
+            }
+            Msg::Finish { reply } => {
+                let _ = reply.send(aggregator.build_bundle());
+                snapshot_tx.send_replace(aggregator.snapshot());
+                break;
+            }
+        }
+        snapshot_tx.send_replace(aggregator.snapshot());
+    }
+}
+
+/// The routes. Unknown paths get 404 and wrong methods 405 from axum itself.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/v1/traces", post(traces))
+        .route("/changes", post(changes))
+        .route("/status", get(status))
+        .with_state(state)
+}
+
+/// Why a request was refused, and with which status.
+#[derive(Debug)]
+enum Reject {
+    Unsupported(&'static str),
+    TooLarge(&'static str),
+    BadRequest(String),
+    Conflict(String),
+    Overloaded,
+    Internal(&'static str),
+}
+
+impl Reject {
+    fn into_response(self, counters: &HandlerCounters) -> Response {
+        let (status, text, counter) = match self {
+            Reject::Unsupported(t) => (
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                t.to_owned(),
+                &counters.rejected_unsupported,
+            ),
+            Reject::TooLarge(t) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                t.to_owned(),
+                &counters.rejected_too_large,
+            ),
+            Reject::BadRequest(t) => (StatusCode::BAD_REQUEST, t, &counters.rejected_bad_request),
+            Reject::Conflict(t) => (StatusCode::CONFLICT, t, &counters.rejected_bad_request),
+            Reject::Overloaded => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "queue full, retry later".to_owned(),
+                &counters.rejected_overload,
+            ),
+            Reject::Internal(t) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                t.to_owned(),
+                &counters.failed_internal,
+            ),
+        };
+        bump(counter);
+        let mut response = (status, text).into_response();
+        if status == StatusCode::SERVICE_UNAVAILABLE {
+            // The OTLP spec says clients should honour this on 503.
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        response
+    }
+}
+
+/// `Content-Type` without parameters, lower-cased: `"Application/JSON; charset=utf-8"` -> `"application/json"`.
+fn media_type(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(CONTENT_TYPE)?.to_str().ok()?;
+    let essence = raw.split(';').next().unwrap_or("");
+    Some(essence.trim().to_ascii_lowercase())
+}
+
+/// Read the whole body, at most `limit` bytes.
+///
+/// Memory stays bounded: `to_bytes` stops with an error as soon as the limit
+/// is passed, it never buffers the rest.
+async fn read_body(headers: &HeaderMap, body: Body, limit: usize) -> Result<Vec<u8>, Reject> {
+    // A truthful Content-Length lets us refuse before reading a single byte.
+    let declared = headers
+        .get(CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if declared.is_some_and(|n| n > limit) {
+        return Err(Reject::TooLarge("body too large"));
+    }
+    match to_bytes(body, limit).await {
+        Ok(bytes) => Ok(bytes.to_vec()),
+        // Over the limit while streaming (a lying or missing Content-Length).
+        // A dropped connection ends up here too; nobody reads that answer.
+        Err(_) => Err(Reject::TooLarge("body too large")),
+    }
+}
+
+/// Gunzip at most `limit` bytes. `take(limit + 1)` stops the decoder one byte
+/// past the limit, so a gzip bomb is never inflated: we read `limit + 1`
+/// bytes at most, notice we passed the limit, and refuse.
+fn gunzip_bounded(compressed: &[u8], limit: usize) -> Result<Vec<u8>, Reject> {
+    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+    let mut out = Vec::new();
+    GzDecoder::new(compressed)
+        .take(cap)
+        .read_to_end(&mut out)
+        .map_err(|_| Reject::BadRequest("corrupt gzip data".to_owned()))?;
+    if out.len() > limit {
+        return Err(Reject::TooLarge("decompressed body too large"));
+    }
+    Ok(out)
+}
+
+async fn traces(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+    bump(&state.counters.requests);
+    match handle_traces(&state, &headers, body).await {
+        Ok(()) => {
+            bump(&state.counters.accepted);
+            // 200 means "queued", not "counted" (limit 3 in the spec). An empty
+            // ExportTraceServiceResponse encodes to zero bytes.
+            (
+                StatusCode::OK,
+                [(CONTENT_TYPE, PROTOBUF)],
+                ExportTraceServiceResponse::default().encode_to_vec(),
+            )
+                .into_response()
+        }
+        Err(reject) => reject.into_response(&state.counters),
+    }
+}
+
+async fn handle_traces(state: &AppState, headers: &HeaderMap, body: Body) -> Result<(), Reject> {
+    if media_type(headers).as_deref() != Some(PROTOBUF) {
+        return Err(Reject::Unsupported(
+            "send application/x-protobuf (JSON is not supported)",
+        ));
+    }
+    let gzip = match headers.get(CONTENT_ENCODING).map(|v| v.to_str()) {
+        None => false,
+        Some(Ok(v)) if v.trim().eq_ignore_ascii_case("gzip") => true,
+        Some(Ok(v)) if v.trim().eq_ignore_ascii_case("identity") => false,
+        Some(_) => return Err(Reject::Unsupported("only gzip or no content encoding")),
+    };
+    let raw = read_body(headers, body, state.limits.max_body_bytes).await?;
+    let bytes = if gzip {
+        gunzip_bounded(&raw, state.limits.max_decompressed_bytes)?
+    } else if raw.len() > state.limits.max_decompressed_bytes {
+        return Err(Reject::TooLarge("body too large"));
+    } else {
+        raw
+    };
+    let request = decode_request(&bytes)
+        .map_err(|_| Reject::BadRequest("not a valid ExportTraceServiceRequest".to_owned()))?;
+    let (spans, converted) = to_observations(&request);
+    let message = Msg::Spans {
+        received_at_secs: (state.clock)(),
+        spans,
+        converted,
+    };
+    // `try_send` never waits. Full -> we answer 503 instead of piling up work.
+    // On failure it hands the message back; we drop it (the sender retries).
+    match state.tx.try_send(message) {
+        Ok(()) => Ok(()),
+        Err(mpsc::error::TrySendError::Full(_)) => Err(Reject::Overloaded),
+        // The aggregator has stopped: retrying cannot help.
+        Err(mpsc::error::TrySendError::Closed(_)) => Err(Reject::Internal("recorder is stopping")),
+    }
+}
+
+async fn changes(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+    bump(&state.counters.requests);
+    match handle_change(&state, &headers, body).await {
+        Ok(event) => match serde_json::to_vec(&event) {
+            Ok(json) => {
+                bump(&state.counters.accepted);
+                ([(CONTENT_TYPE, JSON)], json).into_response()
+            }
+            Err(_) => {
+                Reject::Internal("could not encode the answer").into_response(&state.counters)
+            }
+        },
+        Err(reject) => reject.into_response(&state.counters),
+    }
+}
+
+async fn handle_change(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<ChangeEvent, Reject> {
+    // Only `application/json`. A web page cannot send that type to another
+    // site without the site's permission, so a malicious page cannot forge
+    // change events (a "simple" form post would use text/plain).
+    if media_type(headers).as_deref() != Some(JSON) {
+        return Err(Reject::Unsupported("send application/json"));
+    }
+    let bytes = read_body(headers, body, state.limits.max_change_body_bytes).await?;
+    let draft: ChangeDraft = serde_json::from_slice(&bytes)
+        .map_err(|e| Reject::BadRequest(format!("invalid change JSON: {e}")))?;
+    let (reply, answer) = oneshot::channel();
+    let message = Msg::Change {
+        received_at_secs: (state.clock)(),
+        draft,
+        reply,
+    };
+    match state.tx.try_send(message) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => return Err(Reject::Overloaded),
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            return Err(Reject::Internal("recorder is stopping"))
+        }
+    }
+    // The aggregator owns the list of earlier changes, which the `reverts`
+    // rules need, so we wait for its verdict, but not for ever.
+    match tokio::time::timeout(CHANGE_REPLY_TIMEOUT, answer).await {
+        Err(_) => Err(Reject::Overloaded),
+        Ok(Err(_)) => Err(Reject::Internal("recorder is stopping")),
+        Ok(Ok(Ok(event))) => Ok(event),
+        Ok(Ok(Err(ChangeError::Full { max }))) => Err(Reject::Conflict(format!(
+            "the recorder already holds {max} changes"
+        ))),
+        Ok(Ok(Err(error @ ChangeError::Invalid(_)))) => Err(Reject::BadRequest(error.to_string())),
+    }
+}
+
+async fn status(State(state): State<AppState>) -> Response {
+    #[derive(Serialize)]
+    struct Status<'a> {
+        handler: HandlerSnapshot,
+        aggregator: &'a Snapshot,
+    }
+    // `borrow()` holds a read lock inside the watch channel: finish with it
+    // before any `.await` (there is none below).
+    let snapshot = state.snapshot.borrow();
+    let body = Status {
+        handler: state.counters.snapshot(),
+        aggregator: &snapshot,
+    };
+    match serde_json::to_string_pretty(&body) {
+        Ok(json) => ([(CONTENT_TYPE, JSON)], json).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "could not encode status").into_response(),
+    }
+}

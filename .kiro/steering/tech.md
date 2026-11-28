@@ -35,11 +35,12 @@ otel-demo-config/         collector config for the OpenTelemetry Demo
 ## Libraries
 - OTLP types: `opentelemetry-proto` with `default-features = false,
   features = ["gen-tonic-messages", "trace"]` (prost messages only, no gRPC).
-- HTTP: `axum` 0.8, `tower-http` (request decompression), `tokio`.
+- HTTP: `axum` 0.8 (features `http1`, `tokio` only), `tokio`. Gzip request bodies are decompressed by hand with `flate2` and `Read::take(limit + 1)` so the bound is explicit and testable (spec 05); `tower-http` is not used. Dev: `tower` (`util`) for `Router::oneshot`, `http-body-util`.
 - Graph: `petgraph`. Serialization: `serde`, `serde_json`. Compression: `flate2`
   (pure-Rust backend, WASM-safe).
 - Testing: `proptest` for invariants, plain `#[test]` for examples.
 - WASM: `wasm-bindgen`, `serde-wasm-bindgen`, built with `wasm-pack --target web`.
+- Recorder tests may use `expect` (clippy allows it inside `#[test]`; integration-test helper files carry `#![allow(clippy::expect_used)]`).
 - Check current versions on crates.io when adding a dependency.
 
 ## Cargo features

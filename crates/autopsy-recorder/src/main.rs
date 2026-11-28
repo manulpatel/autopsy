@@ -1,22 +1,26 @@
 //! autopsy-recorder: the local data plane and command-line tool.
 //!
-//! Today it can analyze a `.autopsy` file and check an AI-written postmortem
-//! against it:
-//!
+//!   autopsy-recorder record [--listen ADDR] [--out FILE] [--queue N] [--retain-buckets N]
 //!   autopsy-recorder analyze incident.autopsy
 //!   autopsy-recorder analyze incident.autopsy --postmortem pm.json
 //!   autopsy-recorder analyze incident.autopsy --exclude chg-1,chg-2 --json
 //!
-//! (The OTLP receiver, aggregator and exporter arrive in later specs.)
+//! `record` listens for OTLP/HTTP traces, takes change events on
+//! `POST /changes`, and on Ctrl-C writes a `.autopsy` bundle. `analyze` reads
+//! a bundle and checks an AI-written postmortem against it.
+use std::net::SocketAddr;
+use std::path::PathBuf;
 
-use std::error::Error;
-
+use anyhow::{bail, Context, Result};
 use autopsy_core::analysis::{Report, ServiceStatus};
 use autopsy_core::claims::{ClaimResult, Status};
 use autopsy_core::WordingStatus;
 use autopsy_core::{analyze, check_postmortem, decode, parse_postmortem, ChangeId};
+use autopsy_recorder::config::{Config, Limits, DEFAULT_LISTEN};
+use autopsy_recorder::export::write_bundle;
+use autopsy_recorder::server::{router, spawn_recorder, system_clock};
 
-const USAGE: &str = "usage:\n  autopsy-recorder analyze FILE.autopsy [--postmortem FILE.json] [--exclude ID[,ID...]] [--json]";
+const USAGE: &str = "usage:\n  autopsy-recorder record [--listen ADDR] [--out FILE] [--queue N] [--retain-buckets N]\n  autopsy-recorder analyze FILE.autopsy [--postmortem FILE.json] [--exclude ID[,ID...]] [--json]";
 
 struct Options {
     bundle_path: String,
@@ -25,12 +29,54 @@ struct Options {
     json: bool,
 }
 
-fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
+enum Command {
+    Analyze(Options),
+    Record(Config),
+}
+
+fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     match args.next().as_deref() {
-        Some("analyze") => {}
-        Some("--help" | "-h") | None => return Err(USAGE.to_owned()),
-        Some(other) => return Err(format!("unknown command: {other}\n{USAGE}")),
+        Some("analyze") => parse_analyze(args).map(Command::Analyze),
+        Some("record") => parse_record(args).map(Command::Record),
+        Some("--help" | "-h") | None => Err(USAGE.to_owned()),
+        Some(other) => Err(format!("unknown command: {other}\n{USAGE}")),
     }
+}
+
+fn parse_record(mut args: impl Iterator<Item = String>) -> Result<Config, String> {
+    let mut listen = DEFAULT_LISTEN.to_owned();
+    let mut out = "incident.autopsy".to_owned();
+    let mut limits = Limits::default();
+    while let Some(arg) = args.next() {
+        let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
+        match arg.as_str() {
+            "--listen" => listen = value("--listen")?,
+            "--out" => out = value("--out")?,
+            "--queue" => {
+                limits.queue_capacity = value("--queue")?
+                    .parse()
+                    .map_err(|_| "--queue needs a whole number".to_owned())?;
+            }
+            "--retain-buckets" => {
+                limits.retained_buckets = value("--retain-buckets")?
+                    .parse()
+                    .map_err(|_| "--retain-buckets needs a whole number".to_owned())?;
+            }
+            other => return Err(format!("unknown argument: {other}\n{USAGE}")),
+        }
+    }
+    let listen: SocketAddr = listen
+        .parse()
+        .map_err(|_| format!("--listen needs an address like 127.0.0.1:4318, got {listen}"))?;
+    limits.validate().map_err(|e| e.to_string())?;
+    Ok(Config {
+        listen,
+        out: PathBuf::from(out),
+        limits,
+    })
+}
+
+fn parse_analyze(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut bundle_path = None;
     let mut postmortem_path = None;
     let mut excluded = Vec::new();
@@ -63,9 +109,16 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Options, String>
     })
 }
 
-fn main() -> Result<(), Box<dyn Error>> {
-    let options = parse_args(std::env::args().skip(1))?;
+#[tokio::main]
+async fn main() -> Result<()> {
+    match parse_args(std::env::args().skip(1)) {
+        Ok(Command::Analyze(options)) => run_analyze(&options),
+        Ok(Command::Record(config)) => run_record(config).await,
+        Err(message) => bail!("{message}"),
+    }
+}
 
+fn run_analyze(options: &Options) -> Result<()> {
     let bundle = decode(&std::fs::read(&options.bundle_path)?)?;
     let report = analyze(&bundle, &options.excluded);
     let results = match &options.postmortem_path {
@@ -75,7 +128,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         None => None,
     };
-
     if options.json {
         let out = serde_json::json!({ "report": report, "claims": results });
         println!("{}", serde_json::to_string_pretty(&out)?);
@@ -85,6 +137,69 @@ fn main() -> Result<(), Box<dyn Error>> {
             print_claims(results);
         }
     }
+    Ok(())
+}
+
+/// Wait for the first Ctrl-C. A second one exits at once without writing.
+async fn first_ctrl_c() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        // No signal support: never trigger a shutdown by accident.
+        std::future::pending::<()>().await;
+    }
+    eprintln!("\nCtrl-C: stopping, draining the queue, writing the file (Ctrl-C again to quit without writing)");
+    tokio::spawn(async {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!("second Ctrl-C: exiting without writing");
+            std::process::exit(130);
+        }
+    });
+}
+
+async fn run_record(config: Config) -> Result<()> {
+    // Fail before listening if the output cannot possibly be written.
+    if let Some(dir) = config.out.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if !dir.is_dir() {
+            bail!("the folder for --out does not exist: {}", dir.display());
+        }
+    }
+    let (state, aggregator_task) = spawn_recorder(config.limits.clone(), system_clock())?;
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("could not listen on {}", config.listen))?;
+    if !config.listen.ip().is_loopback() {
+        eprintln!(
+            "WARNING: listening on {} (not loopback). There is no authentication: anyone who can reach this port can send data.",
+            config.listen
+        );
+    }
+    eprintln!(
+        "recording on http://{}  (traces: POST /v1/traces, changes: POST /changes, counters: GET /status)\nCtrl-C stops and writes {}",
+        config.listen,
+        config.out.display()
+    );
+    axum::serve(listener, router(state.clone()))
+        .with_graceful_shutdown(first_ctrl_c())
+        .await
+        .context("the HTTP server failed")?;
+    // Handlers are done. `finish` goes through the same FIFO channel, so it
+    // is processed after every batch that was already queued.
+    let bundle = state.finish().await?;
+    write_bundle(&config.out, &bundle)?;
+    let window = bundle.window();
+    eprintln!(
+        "wrote {}: {} buckets, {} series entries, {} edge entries, {} changes",
+        config.out.display(),
+        window.bucket_count(),
+        bundle.series().len(),
+        bundle.edges().len(),
+        bundle.changes().len()
+    );
+    let counters = state.counters();
+    eprintln!(
+        "requests {}, accepted {}, refused for overload {}",
+        counters.requests, counters.accepted, counters.rejected_overload
+    );
+    let _ = aggregator_task.await;
     Ok(())
 }
 
@@ -247,7 +362,7 @@ mod tests {
 
     #[test]
     fn parses_a_full_command_line() {
-        let o = parse_args(args(&[
+        let Ok(Command::Analyze(o)) = parse_args(args(&[
             "analyze",
             "a.autopsy",
             "--postmortem",
@@ -255,8 +370,9 @@ mod tests {
             "--exclude",
             "chg-1,chg-2",
             "--json",
-        ]))
-        .expect("valid");
+        ])) else {
+            panic!("expected an analyze command");
+        };
         assert_eq!(o.bundle_path, "a.autopsy");
         assert_eq!(o.postmortem_path.as_deref(), Some("p.json"));
         assert_eq!(o.excluded.len(), 2);
@@ -271,5 +387,41 @@ mod tests {
         assert!(parse_args(args(&["analyze", "a", "b"])).is_err()); // two files
         assert!(parse_args(args(&["analyze", "a", "--bogus"])).is_err());
         assert!(parse_args(args(&["analyze", "a", "--postmortem"])).is_err());
+    }
+
+    #[test]
+    fn parses_a_record_command_line() {
+        let Ok(Command::Record(c)) = parse_args(args(&[
+            "record",
+            "--listen",
+            "0.0.0.0:9999",
+            "--out",
+            "x.autopsy",
+            "--queue",
+            "8",
+            "--retain-buckets",
+            "100",
+        ])) else {
+            panic!("expected a record command");
+        };
+        assert_eq!(c.listen.port(), 9999);
+        assert_eq!(c.out, PathBuf::from("x.autopsy"));
+        assert_eq!(c.limits.queue_capacity, 8);
+        assert_eq!(c.limits.retained_buckets, 100);
+    }
+
+    #[test]
+    fn record_defaults_and_bad_values() {
+        let Ok(Command::Record(c)) = parse_args(args(&["record"])) else {
+            panic!("expected a record command");
+        };
+        assert_eq!(c.listen.to_string(), DEFAULT_LISTEN);
+        assert_eq!(c.limits, Limits::default());
+        assert!(parse_args(args(&["record", "--queue", "many"])).is_err());
+        assert!(parse_args(args(&["record", "--queue", "0"])).is_err());
+        assert!(parse_args(args(&["record", "--listen", "nonsense"])).is_err());
+        assert!(parse_args(args(&["record", "--retain-buckets", "5000"])).is_err());
+        assert!(parse_args(args(&["record", "--bogus"])).is_err());
+        assert!(parse_args(args(&["record", "--out"])).is_err());
     }
 }
