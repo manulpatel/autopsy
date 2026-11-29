@@ -1,0 +1,53 @@
+# Autopsy: send a copy of every trace to the Autopsy recorder.
+#
+# The OpenTelemetry Demo loads this file last, on top of its own collector
+# config. Use it with a demo mode that includes the observability stack
+# (`make start` or `make start-minimal`): the list below names
+# `otlp_grpc/jaeger`, which only exists in those modes.
+#
+# The collector merges config files but REPLACES lists. So the traces
+# exporter list must repeat the demo's own exporters. Leaving out
+# `span_metrics` makes the collector fail to start.
+#
+# Why a separate pipeline (found on the first real run, 2026-11-29):
+# the demo's traces pipeline has no batch processor, so the collector hands
+# each request to every exporter and waits. When the recorder was stopped,
+# our exporter's queue filled up, its "queue is full" error went back to the
+# senders, and the demo's own services had their spans refused. Here the main
+# pipeline only hands traces to `forward/autopsy`. The `batch/autopsy`
+# processor accepts them at once and sends them on in the background, so our
+# failures are logged and dropped there and never reach the demo.
+
+connectors:
+  forward/autopsy: {}
+
+processors:
+  batch/autopsy:
+    timeout: 1s
+
+exporters:
+  otlp_http/autopsy:
+    # The recorder listens on 127.0.0.1:4318 on the host by default. Inside a
+    # Docker Desktop container, the host is reachable as host.docker.internal.
+    # The exporter adds /v1/traces itself.
+    endpoint: http://host.docker.internal:4318
+    compression: gzip
+    tls:
+      insecure: true
+    # Covers a short recorder restart or a burst of 503s. Small on purpose:
+    # the demo's collector has a 400 MB memory limit.
+    sending_queue:
+      enabled: true
+      queue_size: 50
+    retry_on_failure:
+      enabled: true
+      max_elapsed_time: 60s
+
+service:
+  pipelines:
+    traces:
+      exporters: [debug, otlp_grpc/jaeger, span_metrics, forward/autopsy]
+    traces/autopsy:
+      receivers: [forward/autopsy]
+      processors: [batch/autopsy]
+      exporters: [otlp_http/autopsy]

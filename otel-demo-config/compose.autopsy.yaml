@@ -1,0 +1,19 @@
+# Optional compose layer for recording the OpenTelemetry Demo with Autopsy.
+#
+# Why: on the first real run (2026-11-29) product-catalog sat at its 20 MiB
+# memory limit with GOMEMLIMIT=16MiB. Go's garbage collector then ran almost
+# all the time (about 200% CPU), its median latency was about 3 s, and
+# recommendation, which calls it, failed 90% of its requests. That is a broken
+# "normal" period before any fault is switched on. This layer gives it room.
+#
+# Use: add `-f ../otel-demo-config/compose.autopsy.yaml` after the demo's own
+# -f files (see README.md). Compose merges `environment` entries by name, so
+# GOMEMLIMIT below replaces the demo's value.
+services:
+  product-catalog:
+    environment:
+      - GOMEMLIMIT=60MiB
+    deploy:
+      resources:
+        limits:
+          memory: 80M
