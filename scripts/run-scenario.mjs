@@ -5,6 +5,7 @@
 //   node scripts/run-scenario.mjs run payment-50            (one scenario)
 //   node scripts/run-scenario.mjs run no-fault payment-50   (several, in order)
 //   node scripts/run-scenario.mjs run all
+//   node scripts/run-scenario.mjs reanalyze /tmp/autopsy/runs/1     (same recordings, current engine)
 //
 // For each scenario this script:
 //   1. checks the demo answers, the recorder port is free and every flag is off;
@@ -142,7 +143,9 @@ export function evaluate(expected, stepIds, report, bundleText) {
     add('steps in first site', expected.steps, got, got === expected.steps);
   }
   if (expected.silent) {
-    const got = report.sites.filter((s) => s.signal === 'traffic_drop').map((s) => s.service);
+    // A silent service is either a fault site (nothing upstream is failing) or a
+    // consequence of a failing caller; both show as signal traffic_drop on the service.
+    const got = (report.services ?? []).filter((s) => s.signal === 'traffic_drop').map((s) => s.service);
     const ok = expected.silent.every((s) => got.includes(s));
     add('silent services', expected.silent, got, ok, ok ? undefined : 'needs silence detection (spec 09 D3b)');
   }
@@ -238,6 +241,41 @@ function summaryLine(r) {
   return `| ${r.scenario} | ${r.passed}/${r.total} | ${r.checks.filter((c) => !c.ok).map((c) => `${c.name}${c.note ? ` (${c.note})` : ''}`).join('; ') || '-'} |`;
 }
 
+/**
+ * Judge recordings that already exist with the CURRENT recorder binary. Same bundles,
+ * same answer key, so a change to the engine is measured on real data and not on
+ * memory. Reads <dir>/<name>.autopsy and <dir>/<name>.result.json (for the change ids).
+ */
+function reanalyze(dir, names, all) {
+  const rows = [];
+  for (const name of names) {
+    const bundle = path.join(dir, `${name}.autopsy`);
+    const stored = path.join(dir, `${name}.result.json`);
+    if (!existsSync(bundle) || !existsSync(stored)) { console.log(`skip ${name}: no recording in ${dir}`); continue; }
+    const before = JSON.parse(readFileSync(stored, 'utf8'));
+    const stepIds = [];
+    for (const s of before.steps ?? []) stepIds[s.step] = s.id;
+    const analysis = spawnSync(BIN, ['analyze', bundle, '--json'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    if (analysis.status !== 0) { console.log(`ERROR ${name}: ${analysis.stderr}`); continue; }
+    const report = JSON.parse(analysis.stdout).report;
+    const checks = evaluate(all[name].expected, stepIds, report, gunzipSync(readFileSync(bundle)).toString('utf8'));
+    const passed = checks.filter((c) => c.ok).length;
+    mkdirSync(OUT, { recursive: true });
+    writeFileSync(path.join(OUT, `${name}.reanalysis.json`), JSON.stringify({
+      scenario: name, engine: BIN, ran_at: new Date().toISOString(),
+      judgement: report.judgement ?? null,
+      sites: report.sites.map((s) => ({ service: s.service, signal: s.signal, steps: s.steps.length })),
+      checks, passed, total: checks.length,
+    }, null, 2));
+    console.log(`${name}: before ${before.passed}/${before.total}, now ${passed}/${checks.length}`);
+    for (const c of checks) console.log(`   ${c.ok ? 'PASS' : 'MISS'}  ${c.name}: expected ${JSON.stringify(c.expected)}, got ${JSON.stringify(c.actual)}${c.note ? ` (${c.note})` : ''}`);
+    rows.push(`| ${name} | ${before.passed}/${before.total} | ${passed}/${checks.length} | ${checks.filter((c) => !c.ok).map((c) => c.name).join('; ') || '-'} |`);
+  }
+  const md = ['| scenario | before | now | still missing |', '|---|---|---|---|', ...rows, ''].join('\n');
+  writeFileSync(path.join(OUT, 'reanalysis.md'), md);
+  console.log('\n' + md);
+}
+
 async function main(argv) {
   const [command, ...names] = argv;
   const all = JSON.parse(readFileSync(path.join(here, 'scenarios.json'), 'utf8')).scenarios;
@@ -245,8 +283,15 @@ async function main(argv) {
     for (const [n, s] of Object.entries(all)) console.log(`${n.padEnd(22)} ${String(s.total_s).padStart(4)}s  ${s.description}`);
     return;
   }
+  if (command === 'reanalyze') {
+    const [dir, ...wanted] = names;
+    if (!dir) { console.error('usage: run-scenario.mjs reanalyze <dir> [name...]'); process.exit(2); }
+    const chosen = wanted.length ? wanted : Object.keys(all).filter((n) => existsSync(path.join(dir, `${n}.autopsy`)));
+    reanalyze(dir, chosen, all);
+    return;
+  }
   if (command !== 'run' || names.length === 0) {
-    console.error('usage: run-scenario.mjs list | run <name...|all>');
+    console.error('usage: run-scenario.mjs list | run <name...|all> | reanalyze <dir> [name...]');
     process.exit(2);
   }
   const chosen = names[0] === 'all' ? Object.keys(all) : names;
