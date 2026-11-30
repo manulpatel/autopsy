@@ -57,12 +57,17 @@ services:
         limits:
           memory: 150M
   otel-collector:
+    # At 100 users the collector's heap reached 487 MiB. Its memory limiter refuses data at
+    # 80% of the container limit and forces garbage collection, and while it does that the
+    # whole pipeline stalls: an 80 s hole with no data from ANY service (measured
+    # 2026-11-30, RSS pinned at 596 of 600 MiB, CPU near zero, both exporters flat). To a
+    # recorder that looks exactly like an outage. 1200 MB puts the limiter at 960 MiB.
     environment:
-      - GOMEMLIMIT=320MiB
+      - GOMEMLIMIT=1000MiB
     deploy:
       resources:
         limits:
-          memory: 600M
+          memory: 1200M
   load-generator:
     environment:
       - LOCUST_USERS=100

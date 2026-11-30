@@ -78,8 +78,16 @@ async function portIsFree() {
   try { await getJson(`${RECORDER}/status`, 1500); return false; } catch { return true; }
 }
 
+const FLAG_FILE = path.join(ROOT, 'opentelemetry-demo', 'src', 'flagd', 'demo.flagd.json');
+const FLAG_SERVICES = path.join(ROOT, 'otel-demo-config', 'flag-services.json');
+
 function startRecorder(outFile, logFile) {
-  const child = spawn(BIN, ['record', '--out', outFile], { stdio: ['ignore', 'pipe', 'pipe'] });
+  // The recorder watches the demo's flag file itself, like it would in use: the runner
+  // only edits the file and never tells the recorder what it did. Set NO_WATCH=1 to post
+  // each change by hand instead (the older path).
+  const args = ['record', '--out', outFile];
+  if (!process.env.NO_WATCH) args.push('--flags', FLAG_FILE, '--flag-services', FLAG_SERVICES);
+  const child = spawn(BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.on('data', (d) => appendFileSync(logFile, d));
   child.stderr.on('data', (d) => appendFileSync(logFile, d));
   child.exited = new Promise((res) => child.on('exit', (code) => res(code)));
@@ -226,14 +234,20 @@ async function runOne(name, scn) {
       if (wait > 0) await sleep(wait * 1000);
       const late = elapsed() - step.at_s;
       if (late > MAX_LATE_S) lateSteps.push({ step: index, late_s: Math.round(late) });
-      const args = ['set', step.flag, step.variant, '--post', RECORDER];
-      if (step.reverts_step !== undefined) args.push('--reverts', stepIds[step.reverts_step]);
+      const args = ['set', step.flag, step.variant];
+      if (process.env.NO_WATCH) {
+        args.push('--post', RECORDER);
+        if (step.reverts_step !== undefined) args.push('--reverts', stepIds[step.reverts_step]);
+      }
       const out = flagCommand(args);
-      const id = /recorded (\S+) at (\d+)/.exec(out);
-      if (!id) throw new Error(`the recorder did not confirm the change: ${out.trim()}`);
-      stepIds[index] = id[1];
-      applied.push({ step: index, id: id[1], at_unix_secs: Number(id[2]), at_s: Math.round(elapsed()), flag: step.flag, variant: step.variant });
-      log(`step ${index}: ${step.flag} -> ${step.variant}  (${id[1]} at t+${Math.round(elapsed())}s)`);
+      const posted = /recorded (\S+) at (\d+)/.exec(out);
+      const changedAt = Number(/^(\d+) /.exec(out)?.[1] ?? 0);
+      if (process.env.NO_WATCH) {
+        if (!posted) throw new Error(`the recorder did not confirm the change: ${out.trim()}`);
+        stepIds[index] = posted[1];
+      }
+      applied.push({ step: index, id: posted?.[1] ?? null, at_unix_secs: changedAt, at_s: Math.round(elapsed()), flag: step.flag, variant: step.variant });
+      log(`step ${index}: ${step.flag} -> ${step.variant}  (at t+${Math.round(elapsed())}s)`);
     }
     const rest = scn.total_s - elapsed();
     if (rest > 0) {
@@ -250,8 +264,34 @@ async function runOne(name, scn) {
   if (analysis.status !== 0) throw new Error(`analyze failed: ${analysis.stderr}`);
   const report = JSON.parse(analysis.stdout).report;
   const bundleText = gunzipSync(readFileSync(outFile)).toString('utf8');
-  const checks = evaluate(scn.expected, stepIds, report, bundleText);
-  const gaps = findGaps(bucketTotals(JSON.parse(bundleText)));
+  const decoded = JSON.parse(bundleText);
+  const extra = [];
+  if (!process.env.NO_WATCH) {
+    // The recorder noticed every flip by itself. Match its changes to the steps by order
+    // (steps are at least 20 s apart, and each one changes exactly one flag).
+    const seen = decoded.changes
+      .filter((c) => c.source === 'flag_watcher')
+      .sort((a, b) => a.at_unix_secs - b.at_unix_secs || a.id.localeCompare(b.id));
+    applied.forEach((a, i) => { a.id = seen[i]?.id ?? null; if (seen[i]) a.at_unix_secs = seen[i].at_unix_secs; stepIds[i] = a.id; });
+    extra.push({
+      name: 'watcher saw every flip',
+      expected: scn.steps.length,
+      actual: seen.length,
+      ok: seen.length === scn.steps.length,
+      note: seen.length === scn.steps.length ? undefined : 'the flag file was edited more often than the recorder noticed (or less)',
+    });
+    // The watcher infers the undo links by itself; they must be the ones the scenario means.
+    const wanted = scn.steps.map((s) => (s.reverts_step === undefined ? null : stepIds[s.reverts_step]));
+    const got = scn.steps.map((_, i) => seen[i]?.reverts ?? null);
+    extra.push({
+      name: 'watcher revert links',
+      expected: wanted,
+      actual: got,
+      ok: JSON.stringify(wanted) === JSON.stringify(got),
+    });
+  }
+  const checks = [...evaluate(scn.expected, stepIds, report, bundleText), ...extra];
+  const gaps = findGaps(bucketTotals(decoded));
   const invalid = [
     ...gaps.map(([a, b, s]) => `no traffic for ${s} s (buckets ${a} to ${b})`),
     ...lateSteps.map((l) => `step ${l.step} ran ${l.late_s} s late`),
