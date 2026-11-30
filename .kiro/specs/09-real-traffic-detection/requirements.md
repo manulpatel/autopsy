@@ -20,15 +20,20 @@ signal, per-operation statistics.
 
 ## Glossary
 - **Block**: `k` consecutive 10-second buckets of one service, judged together.
-  `k` is 1, 3 or 6, so a block is 10, 30 or 60 seconds.
+  `k` is 1, 3, 6 or 12, so a block is 10, 30, 60 or 120 seconds.
 - **Baseline**: the buckets that define "normal" for each service.
 - **Warm-up**: the sparse buckets at the start of a window, before live traffic.
 
 ## Requirements
 
-### D1 — A latency rise needs a minimum size (F2)
-1. A bucket (or block) SHALL count as latency-anomalous only if its median latency is at least `LATENCY_RATIO_PCT` of the baseline median AND at least `MIN_LATENCY_RISE_US` above it. Default `MIN_LATENCY_RISE_US` = 5,000 (5 ms).
-2. A baseline median of 0 SHALL NOT make every bucket anomalous. With the rule above, a service that stays at 0 never trips it.
+### D1 — A latency rise must beat the service's own noise (revised 2026-11-30)
+Precision and accuracy come before a simple rule. No fixed millisecond number decides anything; the
+service's own baseline decides.
+1. For each service, the baseline SHALL give a typical median latency `m` and a typical wobble `w`: the median absolute deviation of the per-bucket medians (the same measure the error rule already uses).
+2. A bucket (or block) SHALL count as latency-anomalous when its median latency is at least `LATENCY_RATIO_PCT` of `m` AND exceeds `m` by at least `LATENCY_WOBBLE_FACTOR * w` (default 4) AND by at least `MIN_LATENCY_RISE_US` (default 1,000, one millisecond: the finest step the data can show reliably).
+3. Tail latency SHALL be a second signal: a bucket (or block) is also latency-anomalous when its 95th percentile is at least `TAIL_RATIO_PCT` (default 200) of the baseline's p95 AND exceeds it by at least `LATENCY_WOBBLE_FACTOR` times the wobble of the per-bucket p95 values AND by at least `MIN_LATENCY_RISE_US`. This catches faults that slow a share of requests and leave the median alone.
+4. A baseline median of 0 SHALL NOT make every bucket anomalous: a service that stays at 0 has no rise of at least 1 ms.
+5. The report SHALL say which latency signal fired: `median`, `tail` or both (`Signal::Latency` keeps its name, with a new detail string in `notes` for the site).
 
 ### D2 — The baseline starts where live traffic starts
 1. The analysis SHALL compute the number of spans per 10-second bucket over all services. The warm-up is the longest leading run of buckets whose total is below half of the median total over the whole window.
@@ -38,12 +43,18 @@ signal, per-operation statistics.
 5. If the remaining window is shorter than `BASELINE_BUCKETS + PERSISTENCE` buckets, the report SHALL say that the recording is too short to judge, and no service SHALL be reported as anomalous.
 
 ### D3 — Low-traffic services are judged in blocks
-1. For each service, the block size `k` SHALL be the smallest of 1, 3, 6 for which the service's baseline requests, scaled to a block (`baseline_requests * k / BASELINE_BUCKETS`), are at least `MIN_BUCKET_REQUESTS`. If none qualifies, the service SHALL have no baseline, as today.
+1. For each service, the block size `k` SHALL be the smallest of 1, 3, 6, 12 for which the service's baseline requests, scaled to a block (`baseline_requests * k / BASELINE_BUCKETS`), are at least `MIN_BUCKET_REQUESTS`. If none qualifies, the service SHALL have no baseline and the report SHALL name it and its measured requests per minute ("cannot be judged: 0.7 requests a minute"), as today but with the number.
 2. Blocks SHALL be formed from the first buckets after the baseline, in order. A trailing partial block SHALL be ignored.
-3. A block SHALL be judged like a bucket today (error rate, latency), using the block's pooled numbers. A block of `k` buckets already lasts `k` buckets, so `ceil(PERSISTENCE / k)` consecutive anomalous blocks make an onset (3, 1, 1 blocks for `k` = 1, 3, 6). The onset SHALL be the first bucket of the first block of that run.
+3. A block SHALL be judged like a bucket today (error rate, latency), using the block's pooled numbers. A block of `k` buckets already lasts `k` buckets, so `ceil(PERSISTENCE / k)` consecutive anomalous blocks make an onset (3, 1, 1, 1 blocks for `k` = 1, 3, 6, 12). The onset SHALL be the first bucket of the first block of that run.
 4. For `k` greater than 1, a block's error rate SHALL also pass the pooled significance test already used for steps (`STEP_Z_SQUARED`), measured against the baseline's pooled counts. This keeps a few failures out of a handful of requests from counting.
 5. For `k` = 1 the behaviour SHALL be exactly today's.
 6. `MIN_BASELINE_REQUESTS` (20) SHALL still apply to the baseline as a whole.
+
+### D3b — A silent service is a failure too (revised 2026-11-30)
+1. A service whose requests per bucket fall to under a quarter of its baseline median for `PERSISTENCE` consecutive buckets (blocks as in D3) SHALL be anomalous with signal `traffic_drop`, if its baseline had at least `MIN_BASELINE_REQUESTS`.
+2. A service that never recorded a request after the baseline SHALL count as a drop (zero in every block).
+3. `traffic_drop` SHALL be reported next to the error and latency signals, and SHALL NOT make a service that is merely idle at night a fault site when ALL services dropped together: if the total requests of all services fell under a quarter, the report SHALL say "the whole system went quiet" and SHALL NOT mark individual services (a stopped load generator is not a failure).
+4. Cut order: D3b is the first item cut inside this spec if time runs out (it was Tier 3).
 
 ### D4 — Same output for data without these cases
 1. For the shipped samples and the generator's scenarios, the report SHALL be unchanged, except for new `notes` text only where a new rule fired. Every difference SHALL be explained in the commit message.
@@ -56,3 +67,4 @@ signal, per-operation statistics.
 ### D6 — Evidence
 1. Before and after the change, the engine SHALL be run on a no-fault recording of the real demo (at least 5 minutes of live traffic). Result before: an incident; result after: no incident.
 2. A dry run with `paymentFailure` at 50% SHALL then be found at `payment` (or `checkout` if `payment` cannot be judged), and the write-up SHALL say which.
+3. Complex runs: two faults at once, a fault in stages, a latency fault, a cascade, a flapping flag, and a harmless deploy next to a real fault. Each SHALL be run, and every result reported, hits and misses, against an answer key written first.
