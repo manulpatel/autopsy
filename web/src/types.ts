@@ -11,12 +11,14 @@ export interface Summary {
   p95_us: number | null;
 }
 
+/** Which kind of "worse" flagged a service. `traffic_drop`: it went quiet. */
+export type Signal = 'errors' | 'latency' | 'both' | 'traffic_drop';
 export type ServiceStatus = 'no_baseline' | 'healthy' | 'anomalous';
 
 export interface ServiceReport {
   service: string;
   status: ServiceStatus;
-  signal: 'errors' | 'latency' | 'both' | null;
+  signal: Signal | null;
   onset: number | null;
   is_root_candidate: boolean;
   before: Summary;
@@ -57,7 +59,7 @@ export interface SiteSuspect {
 export interface FaultSite {
   service: string;
   onset: number;
-  signal: 'errors' | 'latency' | 'both';
+  signal: Signal;
   steps: Step[];
   suspects: SiteSuspect[];
 }
@@ -81,6 +83,15 @@ export interface UnrankedChange {
   reason: UnrankedReason;
 }
 
+/** How much to trust the verdicts: what "normal" was measured on. */
+export type Confidence = 'high' | 'medium' | 'low' | 'none';
+export interface Judgement {
+  baseline_start: number;
+  baseline_buckets: number;
+  /** Sparse buckets skipped at the start (a recorder that had just started). */
+  warmup_skipped: number;
+  confidence: Confidence;
+}
 export interface Report {
   window: { start: number; end: number };
   incident_onset: number | null;
@@ -89,6 +100,8 @@ export interface Report {
   sites: FaultSite[];
   ranking: RankedChange[];
   unranked: UnrankedChange[];
+  /** Optional: reports written before spec 09 do not have it. */
+  judgement?: Judgement;
   notes: string[];
 }
 

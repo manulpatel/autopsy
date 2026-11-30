@@ -47,8 +47,40 @@ pub const PERSISTENCE: usize = 3;
 pub const MIN_ERROR_JUMP_PM: u64 = 150;
 /// ...or by this many times the normal bucket-to-bucket wobble (MAD), if larger.
 pub const MAD_FACTOR: u64 = 4;
-/// Typical (median) latency counts as anomalous at this percent of normal.
+/// Typical (median) latency counts as anomalous at this percent of normal...
 pub const LATENCY_RATIO_PCT: u128 = 150;
+/// ...and only if it also rises by this many times the service's OWN baseline
+/// wobble (so a noisy service needs a bigger rise than a calm one). Spec 09 D1.
+pub const LATENCY_WOBBLE_FACTOR: u64 = 4;
+/// ...and by at least this much in absolute terms (microseconds). A floor, not
+/// the rule: it only stops a rise of a few hundred microseconds from counting.
+pub const MIN_LATENCY_RISE_US: u64 = 1_000;
+/// Tail latency (95th percentile) counts as anomalous at this percent of normal,
+/// with the same wobble and floor rules. Catches faults that slow only some requests.
+pub const TAIL_RATIO_PCT: u128 = 200;
+/// A bucket is "silent" when its requests are under 1 / this of the baseline's average.
+pub const SILENCE_DEN: u64 = 4;
+/// Longer judgement windows for services with little traffic, in buckets (10 s each).
+/// A service is judged on the smallest block that holds enough requests.
+pub const BLOCK_SIZES: [usize; 4] = [1, 3, 6, 12];
+/// The slow tail (95th percentile) needs this many requests per judgement: with fewer,
+/// the 95th percentile is just the single slowest request, and one slow request is noise.
+pub const TAIL_MIN_REQUESTS: u64 = 40;
+/// ...and judgement blocks of at least this many buckets, and `PERSISTENCE` such
+/// blocks in a row. Measured on healthy synthetic traffic (2026-11-30): a single
+/// 10 s or 30 s block's 95th percentile crossed twice the normal one in about 1 block
+/// in 8 to 25, but a 60 s block never did. The tail is the noisiest statistic here, so
+/// it is the slowest to react: it needs about 3 minutes of evidence.
+pub const TAIL_MIN_BUCKETS: usize = 6;
+/// A block of several buckets must also pass the same "bigger than chance" test the
+/// steps use (z squared of at least this), so a few failures out of a handful of
+/// requests do not count.
+pub const BLOCK_Z_SQUARED: u128 = 16;
+/// Fewest baseline buckets that can be judged at all. Below this the report
+/// says so and marks nothing.
+pub const BASELINE_SHORTEST: usize = 3;
+/// From this many baseline buckets on, confidence is "medium" (below: "low").
+pub const BASELINE_MEDIUM: usize = 6;
 /// Score decay: a change this many seconds before onset scores half of the maximum.
 pub const SCORE_HALF_LIFE_SECS: u64 = 60;
 /// Example failed traces kept per service.
@@ -93,6 +125,48 @@ pub enum Signal {
     Errors,
     Latency,
     Both,
+    /// The service went quiet: its requests fell far below normal.
+    TrafficDrop,
+}
+
+/// How much to trust a verdict, from how much healthy data it was measured against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Confidence {
+    /// 10 or more healthy buckets (100 s or more).
+    High,
+    /// 6 to 9 healthy buckets.
+    Medium,
+    /// 3 to 5 healthy buckets. The rules are stricter (spec 09 D2.7).
+    Low,
+    /// Fewer than 3: nothing can be judged.
+    None,
+}
+
+impl Confidence {
+    /// The multiplier on "normal wobble" a rise must beat. Stricter with less data,
+    /// because a wobble measured on few points is itself uncertain.
+    fn wobble_factor(self) -> u64 {
+        match self {
+            Confidence::High => MAD_FACTOR,
+            Confidence::Medium => MAD_FACTOR + 1,
+            Confidence::Low | Confidence::None => MAD_FACTOR + 2,
+        }
+    }
+}
+
+/// What the verdicts in this report were measured against. An AI layer can quote it
+/// ("judged with low confidence on a 40 s baseline").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Judgement {
+    /// First bucket of the healthy period used as "normal".
+    pub baseline_start: BucketTs,
+    /// How many buckets "normal" lasted.
+    pub baseline_buckets: u32,
+    /// Sparse buckets skipped at the start (a recorder that had just started or
+    /// restarted receives a thin trickle before live traffic arrives).
+    pub warmup_skipped: u32,
+    pub confidence: Confidence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -268,6 +342,8 @@ pub struct Report {
     pub unranked: Vec<UnrankedChange>,
     /// Every fault site, sorted by onset then name, at most `MAX_FAULT_SITES`.
     pub sites: Vec<FaultSite>,
+    /// What "normal" was, and how much to trust the verdicts (spec 09).
+    pub judgement: Judgement,
     /// Plain-language caveats about this particular analysis.
     pub notes: Vec<String>,
 }
@@ -298,22 +374,140 @@ struct Detection {
     baseline_ok: bool,
     onset: Option<BucketTs>,
     signal: Option<Signal>,
+    /// Requests seen in the baseline (for saying WHY a service could not be judged).
+    baseline_requests: u64,
+    /// Buckets per judgement block for errors and typical latency (1 for busy services).
+    block: usize,
 }
 
 type Buckets<'a> = BTreeMap<BucketTs, &'a RedStats>;
+
+/// What counts as "normal" in one analysis: where it starts, where it ends, how
+/// much to trust it. Built once and shared by detection, steps and revert evidence,
+/// so they cannot disagree about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Baseline {
+    start: BucketTs,
+    end: BucketTs,
+    /// Sparse buckets skipped before `start`.
+    skipped: usize,
+    buckets: usize,
+    confidence: Confidence,
+}
+
+/// Requests per bucket over ALL services, in window order.
+fn bucket_totals(bundle: &Bundle, window: Window) -> Vec<u64> {
+    let n = usize::try_from(window.bucket_count()).unwrap_or(0);
+    let mut totals = vec![0_u64; n];
+    for entry in bundle.series() {
+        let offset = (entry.bucket.secs().saturating_sub(window.start.secs())) / BUCKET_SECS;
+        if let Some(slot) = usize::try_from(offset).ok().and_then(|i| totals.get_mut(i)) {
+            *slot = slot.saturating_add(entry.stats.count());
+        }
+    }
+    totals
+}
+
+/// How many sparse buckets open the window (spec 09 D2).
+///
+/// A recorder that has just started, or restarted, first receives a thin and
+/// erratic trickle (the sender's retries, then its queue), and only then live
+/// traffic. That trickle is not "normal". The warm-up is the number of buckets
+/// before the first run of `PERSISTENCE` buckets that each hold at least half
+/// of the median bucket total. Even traffic gives 0, so ordinary recordings are
+/// judged exactly as before. It never exceeds half the window: a recording that
+/// is mostly sparse has no clear start, and is judged from its first bucket.
+fn warmup_buckets(totals: &[u64]) -> usize {
+    let n = totals.len();
+    if n < 2 * PERSISTENCE {
+        return 0;
+    }
+    let mut sorted = totals.to_vec();
+    sorted.sort_unstable();
+    let median_total = sorted.get((n - 1) / 2).copied().unwrap_or(0);
+    if median_total == 0 {
+        return 0;
+    }
+    // `total * 2 >= median` is "at least half of the median", in integers.
+    let is_live = |total: u64| u128::from(total) * 2 >= u128::from(median_total);
+    for start in 0..=(n / 2) {
+        let Some(run) = totals.get(start..start + PERSISTENCE) else {
+            break;
+        };
+        if run.iter().all(|&t| is_live(t)) {
+            return start;
+        }
+    }
+    0
+}
+
+/// Choose the healthy period (spec 09 D2).
+///
+/// It starts after the warm-up and lasts `BASELINE_BUCKETS`, but
+///  - it leaves `PERSISTENCE` buckets after it, so there is something to judge
+///    (a short recording gets a short baseline, with lower confidence); and
+///  - it stops before the first change event if that leaves at least
+///    `BASELINE_MEDIUM` buckets (a change inside "normal" would hide its own effect).
+///    A change that leaves fewer is ignored for this purpose.
+fn find_baseline(window: Window, totals: &[u64], first_change: Option<usize>) -> Baseline {
+    let skipped = warmup_buckets(totals);
+    let usable = totals.len().saturating_sub(skipped);
+    let wanted = BASELINE_BUCKETS as usize;
+    let mut buckets = if usable >= wanted + PERSISTENCE {
+        wanted
+    } else {
+        usable.saturating_sub(PERSISTENCE)
+    };
+    if let Some(change_at) = first_change {
+        let room = change_at.saturating_sub(skipped);
+        if change_at >= skipped && room >= BASELINE_MEDIUM && room < buckets {
+            buckets = room;
+        }
+    }
+    let confidence = if buckets >= BASELINE_BUCKETS as usize {
+        Confidence::High
+    } else if buckets >= BASELINE_MEDIUM {
+        Confidence::Medium
+    } else if buckets >= BASELINE_SHORTEST {
+        Confidence::Low
+    } else {
+        Confidence::None
+    };
+    let skipped_u32 = u32::try_from(skipped).unwrap_or(u32::MAX);
+    let buckets_u32 = u32::try_from(buckets).unwrap_or(u32::MAX);
+    Baseline {
+        start: bucket_at(window.start, skipped_u32),
+        end: bucket_at(window.start, skipped_u32.saturating_add(buckets_u32)),
+        skipped,
+        buckets,
+        confidence,
+    }
+}
 
 /// Analyze a bundle. `excluded` changes are left out of the ranking.
 pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
     let window = bundle.window();
     let series = group_series(bundle);
     let callees = group_callees(bundle);
+    let callers = group_callers(bundle);
 
-    let baseline_end = bucket_at(window.start, BASELINE_BUCKETS);
+    // 1: what is "normal"? It starts after the sparse warm-up, and stops before the
+    // first change event if there is room (spec 09 D2).
+    let totals = bucket_totals(bundle, window);
+    let first_change = bundle
+        .changes()
+        .iter()
+        .filter(|c| (window.start.secs()..window.end.secs()).contains(&c.at_unix_secs))
+        .filter_map(|c| usize::try_from((c.at_unix_secs - window.start.secs()) / BUCKET_SECS).ok())
+        .min();
+    let baseline = find_baseline(window, &totals, first_change);
+    let quiet = quiet_mask(&totals, &baseline);
+    let (baseline_start, baseline_end) = (baseline.start, baseline.end);
 
-    // 1 + 2: baseline and detection, per service.
+    // 2: detection, per service.
     let detections: BTreeMap<&ServiceId, Detection> = series
         .iter()
-        .map(|(service, buckets)| (*service, detect(window, baseline_end, buckets)))
+        .map(|(service, buckets)| (*service, detect(window, &baseline, buckets, &quiet)))
         .collect();
 
     let anomalous: BTreeSet<&ServiceId> = detections
@@ -323,16 +517,44 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
         .collect();
 
     // 3: root candidates = anomalous services with no anomalous callee.
+    //
+    // Silence needs its own reading. A failing callee breaks its callers, but a
+    // SILENT service is usually silent because its caller stopped calling it
+    // (checkout cannot reach payment, so payment gets no requests). So a silent
+    // service is not a reason to call its caller a victim, and a silent service
+    // whose caller is failing is a consequence, not a fault site.
     let mut notes = Vec::new();
-    let mut candidates: Vec<&ServiceId> = anomalous
+    for note in baseline_notes(&baseline) {
+        notes.push(note);
+    }
+    let silent: BTreeSet<&ServiceId> = detections
         .iter()
-        .copied()
-        .filter(|service| {
-            !callees
-                .get(service)
-                .is_some_and(|set| set.iter().any(|callee| anomalous.contains(callee)))
-        })
+        .filter(|(_, d)| d.signal == Some(Signal::TrafficDrop))
+        .map(|(service, _)| *service)
         .collect();
+    let loud: BTreeSet<&ServiceId> = anomalous.difference(&silent).copied().collect();
+    let mut candidates: Vec<&ServiceId> = Vec::new();
+    for service in anomalous.iter().copied() {
+        if silent.contains(service) {
+            let failing_caller = callers
+                .get(service)
+                .and_then(|set| set.iter().find(|caller| loud.contains(*caller)));
+            match failing_caller {
+                Some(caller) => notes.push(format!(
+                    "{} went quiet (its requests fell under a quarter of normal) while its caller {} was failing: \
+                     reported as a consequence, not as a fault site.",
+                    service.as_str(),
+                    caller.as_str()
+                )),
+                None => candidates.push(service),
+            }
+        } else if !callees
+            .get(service)
+            .is_some_and(|set| set.iter().any(|callee| loud.contains(callee)))
+        {
+            candidates.push(service);
+        }
+    }
     if candidates.is_empty() && !anomalous.is_empty() {
         // Every anomalous service calls another anomalous one: a call cycle.
         // Fall back to whoever broke first.
@@ -366,10 +588,19 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
         notes.push("No service left its normal range for 3 buckets in a row.".to_owned());
     }
     for (service, d) in &detections {
-        if !d.baseline_ok {
+        if !d.baseline_ok && baseline.confidence != Confidence::None {
+            // Say how little there was, so the reader can tell "idle" from "broken".
+            let per_minute = u128::from(d.baseline_requests) * 60
+                / (u128::from(BUCKET_SECS.unsigned_abs()) * baseline.buckets.max(1) as u128);
             notes.push(format!(
-                "{} had too little baseline traffic to be judged.",
-                service.as_str()
+                "{} had too little baseline traffic to be judged ({} requests in {} s of normal, about {} a minute; \
+                 at least {} are needed, and more than {} a minute for 10 s judgements).",
+                service.as_str(),
+                d.baseline_requests,
+                baseline.buckets as i64 * BUCKET_SECS,
+                per_minute,
+                MIN_BASELINE_REQUESTS,
+                MIN_BUCKET_REQUESTS * 6,
             ));
         }
     }
@@ -454,7 +685,7 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
                         .map(|stats| (stats.errors(), stats.count()))
                 })
                 .collect();
-            let baseline = error_pm(&pool(buckets, window.start, baseline_end)).unwrap_or(0);
+            let baseline = error_pm(&pool(buckets, baseline_start, baseline_end)).unwrap_or(0);
             let onset_index =
                 usize::try_from((onset.secs() - window.start.secs()) / BUCKET_SECS).unwrap_or(0);
             Some((
@@ -581,7 +812,7 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
                 *onset,
                 signal,
                 window,
-                baseline_end,
+                (baseline_start, baseline_end),
                 buckets,
                 bundle.changes(),
                 &excluded_set,
@@ -606,8 +837,44 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
         ranking,
         unranked,
         sites,
+        judgement: Judgement {
+            baseline_start,
+            baseline_buckets: u32::try_from(baseline.buckets).unwrap_or(u32::MAX),
+            warmup_skipped: u32::try_from(baseline.skipped).unwrap_or(u32::MAX),
+            confidence: baseline.confidence,
+        },
         notes,
     }
+}
+
+/// Plain-language notes about how "normal" was chosen. Silent for an ordinary
+/// recording (no warm-up, full baseline), so ordinary reports are unchanged.
+fn baseline_notes(baseline: &Baseline) -> Vec<String> {
+    let mut notes = Vec::new();
+    if baseline.skipped > 0 {
+        notes.push(format!(
+            "The first {} buckets ({} s) were sparse (a recorder that had just started or restarted) \
+             and were skipped; normal was measured from the buckets after them.",
+            baseline.skipped,
+            baseline.skipped as i64 * BUCKET_SECS
+        ));
+    }
+    match baseline.confidence {
+        Confidence::High => {}
+        Confidence::Medium | Confidence::Low => notes.push(format!(
+            "Normal was measured on only {} buckets ({} s), so the verdicts have {} confidence \
+             and the rules are stricter: a rise must be larger to count.",
+            baseline.buckets,
+            baseline.buckets as i64 * BUCKET_SECS,
+            if baseline.confidence == Confidence::Medium { "medium" } else { "low" }
+        )),
+        Confidence::None => notes.push(format!(
+            "Only {} healthy buckets are available (at least {} are needed), so nothing can be judged. \
+             Record longer, or start the recorder before the incident.",
+            baseline.buckets, BASELINE_SHORTEST
+        )),
+    }
+    notes
 }
 
 /// What the revert evidence needs to know about one fault site.
@@ -671,7 +938,7 @@ fn site_steps(
     onset: BucketTs,
     signal: Signal,
     window: Window,
-    baseline_end: BucketTs,
+    baseline_range: (BucketTs, BucketTs),
     buckets: &Buckets<'_>,
     changes: &[crate::change::ChangeEvent],
     excluded: &BTreeSet<&ChangeId>,
@@ -687,7 +954,7 @@ fn site_steps(
                 .map(|stats| (stats.errors(), stats.count()))
         })
         .collect();
-    let baseline = error_pm(&pool(buckets, window.start, baseline_end)).unwrap_or(0);
+    let baseline = error_pm(&pool(buckets, baseline_range.0, baseline_range.1)).unwrap_or(0);
     let scan = find_steps(&counts, baseline);
     let jump = scan
         .steps
@@ -757,88 +1024,256 @@ fn site_steps(
     steps
 }
 
-/// Detect the onset for one service.
-fn detect(window: Window, baseline_end: BucketTs, buckets: &Buckets<'_>) -> Detection {
-    // Baseline: pool the first buckets; collect per-bucket rates for the wobble.
+/// A bucket whose total requests (all services) fell under a quarter of normal.
+/// When the whole system goes quiet (the load generator stopped, night), no single
+/// service is blamed for being silent in that bucket.
+fn quiet_mask(totals: &[u64], baseline: &Baseline) -> Vec<bool> {
+    let from = baseline.skipped;
+    let to = from.saturating_add(baseline.buckets);
+    let sum: u128 = totals
+        .get(from..to)
+        .map(|s| s.iter().map(|&t| u128::from(t)).sum())
+        .unwrap_or(0);
+    if baseline.buckets == 0 || sum == 0 {
+        return vec![false; totals.len()];
+    }
+    let buckets = baseline.buckets as u128;
+    totals
+        .iter()
+        .map(|&t| u128::from(t) * u128::from(SILENCE_DEN) * buckets < sum)
+        .collect()
+}
+
+/// Pool `k` consecutive buckets starting at window bucket `i`.
+fn pool_block(buckets: &Buckets<'_>, window: Window, i: usize, k: usize) -> RedStats {
     let mut pooled = RedStats::new();
-    let mut rates = Vec::new();
-    if window.start < baseline_end {
-        for (_, stats) in buckets.range(window.start..baseline_end) {
+    for j in i..i.saturating_add(k) {
+        let at = bucket_at(window.start, u32::try_from(j).unwrap_or(u32::MAX));
+        if let Some(stats) = buckets.get(&at) {
             pooled.merge(stats);
-            if let Some(rate) = bucket_rate_pm(stats) {
-                rates.push(rate);
-            }
         }
     }
+    pooled
+}
+
+/// The smallest block size (in buckets) whose expected request count reaches `need`,
+/// given the baseline's totals. `None` if even the largest block is too thin.
+fn block_size_for(baseline_requests: u64, baseline_buckets: usize, need: u64) -> Option<usize> {
+    BLOCK_SIZES.iter().copied().find(|&k| {
+        u128::from(baseline_requests) * k as u128 >= u128::from(need) * baseline_buckets as u128
+    })
+}
+
+/// Is `errors` of `requests` a bigger error rate than `base_errors` of `base_requests`,
+/// by more than chance? The pooled two-proportion z test, in integers:
+/// z squared = (e*bn - be*n)^2 * N / (n * bn * E * (N - E)), compared with 16.
+/// (The same test the steps use, so there is one significance rule to explain.)
+fn rate_beats_chance(errors: u64, requests: u64, base_errors: u64, base_requests: u64) -> bool {
+    let (e, n) = (u128::from(errors), u128::from(requests));
+    let (be, bn) = (u128::from(base_errors), u128::from(base_requests));
+    if n == 0 || bn == 0 {
+        return false;
+    }
+    let all_requests = n + bn;
+    let all_errors = e + be;
+    // Only a RISE counts: e/n must exceed be/bn (cross-multiplied, no division).
+    if e * bn <= be * n {
+        return false;
+    }
+    let spread = (e * bn - be * n).pow(2);
+    let den = n * bn * all_errors * (all_requests - all_errors);
+    if den == 0 {
+        return true; // every request failed on both sides of a real rise
+    }
+    spread.saturating_mul(all_requests) >= BLOCK_Z_SQUARED.saturating_mul(den)
+}
+
+/// Onset (in buckets from the first judged bucket) of the first run of enough flagged
+/// blocks. `need` blocks of `k` buckets last about `PERSISTENCE` buckets either way:
+/// 3 blocks of 1, then 1 block of 3, 6 or 12.
+fn block_onset(flags: &[bool], k: usize) -> Option<usize> {
+    block_onset_n(flags, k, PERSISTENCE.div_ceil(k.max(1)))
+}
+
+/// Like `block_onset`, with an explicit number of blocks in a row.
+fn block_onset_n(flags: &[bool], k: usize, need: usize) -> Option<usize> {
+    let mut run = 0_usize;
+    for (i, &hit) in flags.iter().enumerate() {
+        run = if hit { run + 1 } else { 0 };
+        if run >= need {
+            return Some((i + 1 - need) * k);
+        }
+    }
+    None
+}
+
+/// Detect the onset for one service.
+///
+/// Three kinds of "worse" (spec 09): errors rose, latency rose (the typical request
+/// or the slow tail), or the service went quiet. Each has its own flags per block;
+/// about `PERSISTENCE` buckets in a row make an onset. A busy service is judged
+/// bucket by bucket, as before. A service with less traffic is judged on longer
+/// blocks, so each judgement rests on enough requests.
+fn detect(window: Window, baseline: &Baseline, buckets: &Buckets<'_>, quiet: &[bool]) -> Detection {
+    let mut detection = Detection {
+        baseline_ok: false,
+        onset: None,
+        signal: None,
+        baseline_requests: 0,
+        block: 1,
+    };
+    if baseline.confidence == Confidence::None {
+        return detection;
+    }
+    let factor = baseline.confidence.wobble_factor();
+
+    let mut pooled = RedStats::new();
+    if baseline.start < baseline.end {
+        for (_, stats) in buckets.range(baseline.start..baseline.end) {
+            pooled.merge(stats);
+        }
+    }
+    detection.baseline_requests = pooled.count();
     let base_p50 = pooled.hist().quantile(Permille::P50);
     let (Some(base_rate), Some(base_p50)) = (error_pm(&pooled), base_p50) else {
-        return Detection {
-            baseline_ok: false,
-            onset: None,
-            signal: None,
-        };
+        return detection;
     };
-    if pooled.count() < MIN_BASELINE_REQUESTS || rates.is_empty() {
-        return Detection {
-            baseline_ok: false,
-            onset: None,
-            signal: None,
-        };
+    if pooled.count() < MIN_BASELINE_REQUESTS {
+        return detection;
     }
+    // Block size for errors and typical latency (D3).
+    let Some(k) = block_size_for(pooled.count(), baseline.buckets, MIN_BUCKET_REQUESTS) else {
+        return detection;
+    };
+    // Baseline blocks: the per-block numbers whose spread is "normal wobble".
+    let baseline_first = baseline.skipped;
+    let baseline_blocks = |size: usize| -> Vec<RedStats> {
+        (0..baseline.buckets / size)
+            .map(|b| pool_block(buckets, window, baseline_first + b * size, size))
+            .collect()
+    };
+    let mut rates = Vec::new();
+    let mut p50s = Vec::new();
+    for block in baseline_blocks(k) {
+        if block.count() >= MIN_BUCKET_REQUESTS {
+            rates.extend(error_pm(&block));
+            p50s.extend(block.hist().quantile(Permille::P50));
+        }
+    }
+    if rates.is_empty() {
+        return detection;
+    }
+    detection.baseline_ok = true;
+    detection.block = k;
     let wobble = mad(&mut rates);
-    let error_limit = base_rate.saturating_add(MIN_ERROR_JUMP_PM.max(MAD_FACTOR * wobble));
+    let wobble_p50 = mad(&mut p50s);
+    let error_limit =
+        base_rate.saturating_add(MIN_ERROR_JUMP_PM.max(factor.saturating_mul(wobble)));
 
-    // Walk every bucket after the baseline and flag it.
-    let total = window.bucket_count();
+    // The tail needs more requests per judgement than errors do (see TAIL_MIN_REQUESTS),
+    // and at least three baseline blocks to measure its wobble.
+    let tail_block = block_size_for(pooled.count(), baseline.buckets, TAIL_MIN_REQUESTS)
+        .map(|size| size.max(TAIL_MIN_BUCKETS))
+        .filter(|&size| baseline.buckets / size >= BASELINE_SHORTEST);
+    let base_p95 = pooled.hist().quantile(Permille::P95).unwrap_or(base_p50);
+    let wobble_p95 = tail_block.map_or(0, |size| {
+        let mut p95s: Vec<u64> = baseline_blocks(size)
+            .iter()
+            .filter(|b| b.count() >= TAIL_MIN_REQUESTS)
+            .filter_map(|b| b.hist().quantile(Permille::P95))
+            .collect();
+        mad(&mut p95s)
+    });
+
+    let first = baseline.skipped.saturating_add(baseline.buckets);
+    let total = usize::try_from(window.bucket_count()).unwrap_or(0);
+
+    // Errors and typical latency, in blocks of `k`.
     let mut error_flags = Vec::new();
-    let mut latency_flags = Vec::new();
-    for i in BASELINE_BUCKETS..total {
-        let stats = buckets.get(&bucket_at(window.start, i));
-        let judged = stats.filter(|s| s.count() >= MIN_BUCKET_REQUESTS);
-        let error_hit = judged
-            .and_then(|s| bucket_rate_pm(s))
-            .is_some_and(|rate| rate >= error_limit);
-        let latency_hit = judged
-            .and_then(|s| s.hist().quantile(Permille::P50))
-            .is_some_and(|p50| u128::from(p50) * 100 >= u128::from(base_p50) * LATENCY_RATIO_PCT);
-        error_flags.push(error_hit);
-        latency_flags.push(latency_hit);
+    let mut median_flags = Vec::new();
+    let mut i = first;
+    while i + k <= total {
+        let block = pool_block(buckets, window, i, k);
+        let judged = block.count() >= MIN_BUCKET_REQUESTS;
+        let rate_hit = judged
+            && error_pm(&block).is_some_and(|rate| {
+                rate >= error_limit
+                    && (k == 1
+                        || rate_beats_chance(
+                            block.errors(),
+                            block.count(),
+                            pooled.errors(),
+                            pooled.count(),
+                        ))
+            });
+        // Typical latency: 150% of normal AND more than `factor` times this service's
+        // own wobble above it AND at least `MIN_LATENCY_RISE_US` above it.
+        let median_hit = judged
+            && block.hist().quantile(Permille::P50).is_some_and(|p50| {
+                u128::from(p50) * 100 >= u128::from(base_p50) * LATENCY_RATIO_PCT
+                    && p50 >= base_p50.saturating_add(factor.saturating_mul(wobble_p50))
+                    && p50 >= base_p50.saturating_add(MIN_LATENCY_RISE_US)
+            });
+        error_flags.push(rate_hit);
+        median_flags.push(median_hit);
+        i += k;
     }
 
-    let error_onset = first_persistent_run(&error_flags);
-    let latency_onset = first_persistent_run(&latency_flags);
+    // Slow tail, in its own (larger) blocks.
+    let mut tail_flags = Vec::new();
+    if let Some(size) = tail_block {
+        let mut i = first;
+        while i + size <= total {
+            let block = pool_block(buckets, window, i, size);
+            let hit = block.count() >= TAIL_MIN_REQUESTS
+                && block.hist().quantile(Permille::P95).is_some_and(|p95| {
+                    u128::from(p95) * 100 >= u128::from(base_p95) * TAIL_RATIO_PCT
+                        && p95 >= base_p95.saturating_add(factor.saturating_mul(wobble_p95))
+                        && p95 >= base_p95.saturating_add(MIN_LATENCY_RISE_US)
+                });
+            tail_flags.push(hit);
+            i += size;
+        }
+    }
+
+    // Silence, bucket by bucket. Only for a service that normally has enough
+    // traffic to notice it going missing.
+    let baseline_buckets = baseline.buckets as u128;
+    let silence_capable =
+        u128::from(pooled.count()) >= u128::from(MIN_BUCKET_REQUESTS) * baseline_buckets;
+    let silence_flags: Vec<bool> = (first..total)
+        .map(|i| {
+            let at = bucket_at(window.start, u32::try_from(i).unwrap_or(u32::MAX));
+            let requests = buckets.get(&at).map_or(0, |s| s.count());
+            silence_capable
+                && !quiet.get(i).copied().unwrap_or(false)
+                && u128::from(requests) * u128::from(SILENCE_DEN) * baseline_buckets
+                    < u128::from(pooled.count())
+        })
+        .collect();
+
+    let error_onset = block_onset(&error_flags, k);
+    let median_onset = block_onset(&median_flags, k);
+    let tail_onset = tail_block.and_then(|size| block_onset_n(&tail_flags, size, PERSISTENCE));
+    let latency_onset = [median_onset, tail_onset].into_iter().flatten().min();
+    let silence_onset = block_onset(&silence_flags, 1);
     let (index, signal) = match (error_onset, latency_onset) {
         (Some(e), Some(l)) if e == l => (e, Signal::Both),
         (Some(e), Some(l)) if e < l => (e, Signal::Errors),
         (Some(_), Some(l)) => (l, Signal::Latency),
         (Some(e), None) => (e, Signal::Errors),
         (None, Some(l)) => (l, Signal::Latency),
-        (None, None) => {
-            return Detection {
-                baseline_ok: true,
-                onset: None,
-                signal: None,
-            }
-        }
+        // Only when nothing else is wrong: a failing service that also gets
+        // fewer requests is reported by its errors or its latency.
+        (None, None) => match silence_onset {
+            Some(s) => (s, Signal::TrafficDrop),
+            None => return detection,
+        },
     };
-    let bucket_number = BASELINE_BUCKETS.saturating_add(u32::try_from(index).unwrap_or(0));
-    Detection {
-        baseline_ok: true,
-        onset: Some(bucket_at(window.start, bucket_number)),
-        signal: Some(signal),
-    }
-}
-
-/// Index where the first run of `PERSISTENCE` consecutive `true`s starts.
-fn first_persistent_run(flags: &[bool]) -> Option<usize> {
-    let mut run = 0_usize;
-    for (i, &hit) in flags.iter().enumerate() {
-        run = if hit { run + 1 } else { 0 };
-        if run >= PERSISTENCE {
-            return Some(i + 1 - PERSISTENCE);
-        }
-    }
-    None
+    let bucket_number = u32::try_from(first.saturating_add(index)).unwrap_or(u32::MAX);
+    detection.onset = Some(bucket_at(window.start, bucket_number));
+    detection.signal = Some(signal);
+    detection
 }
 
 /// Start of the `n`th bucket after `start`.
@@ -857,6 +1292,17 @@ fn group_series(bundle: &Bundle) -> BTreeMap<&ServiceId, Buckets<'_>> {
             .entry(&entry.service)
             .or_default()
             .insert(entry.bucket, &entry.stats);
+    }
+    grouped
+}
+
+fn group_callers(bundle: &Bundle) -> BTreeMap<&ServiceId, BTreeSet<&ServiceId>> {
+    let mut grouped: BTreeMap<&ServiceId, BTreeSet<&ServiceId>> = BTreeMap::new();
+    for entry in bundle.edges() {
+        grouped
+            .entry(&entry.edge.callee)
+            .or_default()
+            .insert(&entry.edge.caller);
     }
     grouped
 }
@@ -903,15 +1349,6 @@ fn error_pm(stats: &RedStats) -> Option<u64> {
     Some(u64::try_from(pm).unwrap_or(u64::MAX))
 }
 
-/// Like `error_pm`, but `None` for buckets too small to judge.
-fn bucket_rate_pm(stats: &RedStats) -> Option<u64> {
-    if stats.count() < MIN_BUCKET_REQUESTS {
-        None
-    } else {
-        error_pm(stats)
-    }
-}
-
 /// Median (the lower middle value for an even count); 0 for no values.
 fn median(values: &mut [u64]) -> u64 {
     values.sort_unstable();
@@ -955,11 +1392,11 @@ mod tests {
 
     #[test]
     fn persistence_needs_three_in_a_row() {
-        assert_eq!(first_persistent_run(&[]), None);
-        assert_eq!(first_persistent_run(&[true, true]), None);
-        assert_eq!(first_persistent_run(&[true, true, false, true, true]), None);
-        assert_eq!(first_persistent_run(&[false, true, true, true]), Some(1));
-        assert_eq!(first_persistent_run(&[true, true, true, true]), Some(0));
+        assert_eq!(block_onset(&[], 1), None);
+        assert_eq!(block_onset(&[true, true], 1), None);
+        assert_eq!(block_onset(&[true, true, false, true, true], 1), None);
+        assert_eq!(block_onset(&[false, true, true, true], 1), Some(1));
+        assert_eq!(block_onset(&[true, true, true, true], 1), Some(0));
     }
 
     #[test]
@@ -1036,6 +1473,412 @@ mod tests {
             report.root_candidates,
             vec![ServiceId::new("a"), ServiceId::new("b")]
         );
+    }
+
+    // ----- spec 09: detection on real traffic -----
+
+    mod real_traffic {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// requests, errors, latency (microseconds) of one service in one bucket.
+        type Cell = (u64, u64, u64);
+
+        fn start() -> BucketTs {
+            BucketTs::from_unix_secs(1_700_000_000)
+        }
+
+        /// A bundle of `n` buckets. Each service is a function from bucket number to
+        /// its numbers; a cell with 0 requests is left out (as the recorder does).
+        /// `edges` are (caller, callee) pairs, present in every bucket.
+        fn build(
+            n: u32,
+            services: &[(&str, &dyn Fn(u32) -> Cell)],
+            edges: &[(&str, &str)],
+        ) -> Bundle {
+            let window = Window {
+                start: start(),
+                end: bucket_at(start(), n),
+            };
+            let mut series = Vec::new();
+            let mut edge_entries = Vec::new();
+            for (name, cell) in services {
+                for i in 0..n {
+                    let (requests, errors, latency) = cell(i);
+                    if requests == 0 {
+                        continue;
+                    }
+                    let mut stats = RedStats::new();
+                    for r in 0..requests {
+                        stats.record(latency, r < errors);
+                    }
+                    series.push(SeriesEntry {
+                        service: ServiceId::new(*name),
+                        bucket: bucket_at(start(), i),
+                        stats,
+                    });
+                }
+            }
+            for (caller, callee) in edges {
+                for i in 0..n {
+                    let mut stats = RedStats::new();
+                    for _ in 0..20 {
+                        stats.record(1_000, false);
+                    }
+                    edge_entries.push(EdgeEntry {
+                        edge: EdgeKey {
+                            caller: ServiceId::new(*caller),
+                            callee: ServiceId::new(*callee),
+                        },
+                        bucket: bucket_at(start(), i),
+                        stats,
+                    });
+                }
+            }
+            Bundle::new(window, series, edge_entries, vec![], vec![]).expect("valid")
+        }
+
+        fn steady(requests: u64, latency: u64) -> impl Fn(u32) -> Cell {
+            move |_| (requests, 0, latency)
+        }
+
+        // --- the warm-up ---
+
+        #[test]
+        fn even_traffic_has_no_warmup() {
+            assert_eq!(warmup_buckets(&[100; 30]), 0);
+            assert_eq!(warmup_buckets(&[]), 0);
+            assert_eq!(warmup_buckets(&[0; 30]), 0);
+        }
+
+        #[test]
+        fn a_thin_start_is_skipped_up_to_the_first_live_run() {
+            // Three thin buckets, then live traffic.
+            let mut totals = vec![10, 30, 20];
+            totals.extend([500; 27]);
+            assert_eq!(warmup_buckets(&totals), 3);
+        }
+
+        #[test]
+        fn one_lucky_bucket_does_not_end_the_warmup_but_three_in_a_row_do() {
+            // The real recording after an outage looked like this: bursts with holes.
+            let mut totals = vec![
+                58, 991, 1107, 144, 44, 364, 548, 453, 55, 321, 731, 254, 117,
+            ];
+            totals.extend([1500; 40]);
+            assert_eq!(warmup_buckets(&totals), 13);
+        }
+
+        #[test]
+        fn a_recording_that_is_mostly_thin_has_no_clear_start() {
+            // 20 thin buckets then 10 live: the thin part is more than half the window.
+            let mut totals = vec![10; 20];
+            totals.extend([500; 10]);
+            assert_eq!(warmup_buckets(&totals), 0);
+        }
+
+        proptest! {
+            /// Whatever the traffic: the warm-up is at most half the window, and when
+            /// there is one, the next three buckets are live (at least half the median).
+            #[test]
+            fn warmup_is_bounded_and_ends_in_live_traffic(totals in proptest::collection::vec(0_u64..2_000, 0..80)) {
+                let w = warmup_buckets(&totals);
+                prop_assert!(w <= totals.len() / 2);
+                if w > 0 {
+                    let mut sorted = totals.clone();
+                    sorted.sort_unstable();
+                    let median_total = sorted[(totals.len() - 1) / 2];
+                    for t in &totals[w..w + PERSISTENCE] {
+                        prop_assert!(u128::from(*t) * 2 >= u128::from(median_total));
+                    }
+                }
+            }
+
+            /// More failures out of the same requests never turn "flagged" into "not flagged".
+            #[test]
+            fn a_higher_error_count_is_never_less_significant(
+                n in 1_u64..200, e in 0_u64..200, base_n in 1_u64..2_000, base_e in 0_u64..2_000,
+            ) {
+                let (e, base_e) = (e.min(n), base_e.min(base_n));
+                if rate_beats_chance(e, n, base_e, base_n) && e < n {
+                    prop_assert!(rate_beats_chance(e + 1, n, base_e, base_n));
+                }
+            }
+        }
+
+        // --- the baseline ---
+
+        #[test]
+        fn a_change_shortens_the_baseline_only_when_enough_room_is_left() {
+            let window = Window {
+                start: start(),
+                end: bucket_at(start(), 40),
+            };
+            let totals = vec![100_u64; 40];
+            // Change at bucket 8: 8 healthy buckets before it (medium confidence).
+            let b = find_baseline(window, &totals, Some(8));
+            assert_eq!((b.buckets, b.confidence), (8, Confidence::Medium));
+            // Change at bucket 4: too little room, so the baseline stays full.
+            let b = find_baseline(window, &totals, Some(4));
+            assert_eq!((b.buckets, b.confidence), (10, Confidence::High));
+            // Change far later: no effect.
+            let b = find_baseline(window, &totals, Some(30));
+            assert_eq!(b.buckets, 10);
+        }
+
+        #[test]
+        fn a_short_recording_gets_a_short_baseline_and_a_lower_confidence() {
+            let window = Window {
+                start: start(),
+                end: bucket_at(start(), 8),
+            };
+            let b = find_baseline(window, &[100; 8], None);
+            // 8 buckets, 3 kept for judging, 5 for normal.
+            assert_eq!((b.buckets, b.confidence), (5, Confidence::Low));
+            let window = Window {
+                start: start(),
+                end: bucket_at(start(), 5),
+            };
+            let b = find_baseline(window, &[100; 5], None);
+            assert_eq!((b.buckets, b.confidence), (2, Confidence::None));
+        }
+
+        #[test]
+        fn a_recording_too_short_to_judge_says_so_and_marks_nothing() {
+            let bundle = build(
+                5,
+                &[("a", &|i| {
+                    if i >= 2 {
+                        (20, 20, 1_000)
+                    } else {
+                        (20, 0, 1_000)
+                    }
+                })],
+                &[],
+            );
+            let report = analyze(&bundle, &[]);
+            assert_eq!(report.judgement.confidence, Confidence::None);
+            assert_eq!(report.incident_onset, None);
+            assert!(report
+                .notes
+                .iter()
+                .any(|n| n.contains("nothing can be judged")));
+        }
+
+        #[test]
+        fn a_short_but_clear_failure_is_found_with_low_confidence() {
+            // 9 buckets: 6 kept as normal (3 are kept for judging), then total failure.
+            // Stricter rules than a full baseline, and still found.
+            let bundle = build(
+                9,
+                &[("a", &|i| {
+                    if i >= 6 {
+                        (20, 20, 1_000)
+                    } else {
+                        (20, 0, 1_000)
+                    }
+                })],
+                &[],
+            );
+            let report = analyze(&bundle, &[]);
+            assert_eq!(report.judgement.confidence, Confidence::Medium);
+            assert!(report.root_candidates.contains(&ServiceId::new("a")));
+            assert!(report.notes.iter().any(|n| n.contains("medium confidence")));
+        }
+
+        // --- F2: zero and tiny latencies ---
+
+        #[test]
+        fn a_service_whose_latency_is_zero_is_never_slower_than_normal() {
+            // image-provider on the real demo: spans shorter than a microsecond.
+            let bundle = build(40, &[("a", &steady(20, 0))], &[]);
+            let report = analyze(&bundle, &[]);
+            assert_eq!(report.incident_onset, None);
+        }
+
+        #[test]
+        fn a_real_latency_rise_is_found_and_a_rise_below_the_floor_is_not() {
+            let slow = |i: u32| (20, 0, if i >= 20 { 400_000 } else { 80_000 });
+            let report = analyze(&build(40, &[("a", &slow)], &[]), &[]);
+            assert!(report.root_candidates.contains(&ServiceId::new("a")));
+            assert_eq!(report.sites[0].signal, Signal::Latency);
+            // 100 us to 400 us is four times slower but under the 1 ms floor.
+            let tiny = |i: u32| (20, 0, if i >= 20 { 400 } else { 100 });
+            let report = analyze(&build(40, &[("a", &tiny)], &[]), &[]);
+            assert_eq!(report.incident_onset, None);
+        }
+
+        // --- F3: a thin start ---
+
+        #[test]
+        fn a_thin_start_is_not_mistaken_for_normal() {
+            // Buckets 0-3 hold a trickle (3 requests), then live traffic. Before the
+            // fix the "normal" period was the trickle and the service had no baseline.
+            let svc = |i: u32| if i < 4 { (3, 0, 1_000) } else { (20, 0, 1_000) };
+            let other = |i: u32| if i < 4 { (2, 0, 1_000) } else { (30, 0, 1_000) };
+            let report = analyze(&build(40, &[("a", &svc), ("b", &other)], &[]), &[]);
+            assert_eq!(report.judgement.warmup_skipped, 4);
+            assert_eq!(report.incident_onset, None);
+            assert!(report
+                .services
+                .iter()
+                .all(|s| s.status == ServiceStatus::Healthy));
+            assert!(report.notes.iter().any(|n| n.contains("sparse")));
+        }
+
+        #[test]
+        fn a_fault_after_a_thin_start_is_still_found() {
+            let svc = |i: u32| match i {
+                0..=3 => (3, 0, 1_000),
+                4..=24 => (20, 0, 1_000),
+                _ => (20, 10, 1_000),
+            };
+            let other = |i: u32| if i < 4 { (2, 0, 1_000) } else { (30, 0, 1_000) };
+            let report = analyze(&build(40, &[("a", &svc), ("b", &other)], &[]), &[]);
+            assert_eq!(report.judgement.warmup_skipped, 4);
+            assert_eq!(report.root_candidates, vec![ServiceId::new("a")]);
+        }
+
+        // --- silence ---
+
+        #[test]
+        fn a_service_that_goes_quiet_is_found_by_its_silence() {
+            let dying = |i: u32| if i < 25 { (20, 0, 1_000) } else { (0, 0, 0) };
+            let report = analyze(
+                &build(40, &[("a", &dying), ("b", &steady(30, 1_000))], &[]),
+                &[],
+            );
+            assert_eq!(report.root_candidates, vec![ServiceId::new("a")]);
+            assert_eq!(report.sites[0].signal, Signal::TrafficDrop);
+        }
+
+        #[test]
+        fn when_everything_goes_quiet_together_nobody_is_blamed() {
+            // The load generator stopped: every service drops at once.
+            let all = |i: u32| if i < 25 { (20, 0, 1_000) } else { (0, 0, 0) };
+            let report = analyze(&build(40, &[("a", &all), ("b", &all)], &[]), &[]);
+            assert_eq!(report.incident_onset, None);
+        }
+
+        #[test]
+        fn a_silent_service_whose_caller_is_failing_is_a_consequence() {
+            // checkout cannot reach payment: checkout fails, payment gets no calls.
+            let checkout = |i: u32| {
+                if i < 25 {
+                    (20, 0, 1_000)
+                } else {
+                    (20, 15, 1_000)
+                }
+            };
+            let payment = |i: u32| if i < 25 { (20, 0, 1_000) } else { (0, 0, 0) };
+            let other = steady(30, 1_000);
+            let report = analyze(
+                &build(
+                    40,
+                    &[
+                        ("checkout", &checkout),
+                        ("payment", &payment),
+                        ("other", &other),
+                    ],
+                    &[("checkout", "payment")],
+                ),
+                &[],
+            );
+            assert_eq!(report.root_candidates, vec![ServiceId::new("checkout")]);
+            let payment_report = report.service(&ServiceId::new("payment")).expect("listed");
+            assert_eq!(payment_report.signal, Some(Signal::TrafficDrop));
+            assert!(!payment_report.is_root_candidate);
+            assert!(report.notes.iter().any(|n| n.contains("consequence")));
+        }
+
+        // --- F4: low traffic, judged in blocks ---
+
+        #[test]
+        fn the_same_failure_rate_is_judged_on_more_buckets_when_traffic_is_thin() {
+            // 2 requests per bucket: 20 in the baseline, too few for a 10 s judgement.
+            let baseline = pool_stats(&[(2, 0)], 10);
+            assert_eq!(block_size_for(baseline, 10, MIN_BUCKET_REQUESTS), Some(3));
+            // 1 request per bucket needs 6 buckets; 0.5 per bucket needs 12; fewer: never.
+            assert_eq!(block_size_for(10, 10, MIN_BUCKET_REQUESTS), Some(6));
+            assert_eq!(block_size_for(5, 10, MIN_BUCKET_REQUESTS), Some(12));
+            assert_eq!(block_size_for(4, 10, MIN_BUCKET_REQUESTS), None);
+            assert_eq!(block_size_for(500, 10, MIN_BUCKET_REQUESTS), Some(1));
+        }
+
+        fn pool_stats(per_bucket: &[(u64, u64)], buckets: u64) -> u64 {
+            per_bucket.iter().map(|(r, _)| r * buckets).sum()
+        }
+
+        #[test]
+        fn a_low_traffic_service_that_starts_failing_completely_is_found() {
+            // Two requests per bucket, so 20 in the baseline (the minimum), and then
+            // everything fails. At 10 s per judgement it could never be judged.
+            let thin = |i: u32| if i < 25 { (2, 0, 1_000) } else { (2, 2, 1_000) };
+            let report = analyze(
+                &build(60, &[("a", &thin), ("b", &steady(30, 1_000))], &[]),
+                &[],
+            );
+            assert_eq!(report.root_candidates, vec![ServiceId::new("a")]);
+            // Found a little late: judged in blocks of 3 buckets.
+            let onset = report
+                .service(&ServiceId::new("a"))
+                .and_then(|s| s.onset)
+                .expect("onset");
+            assert!(onset.secs() >= bucket_at(start(), 25).secs());
+            assert!(onset.secs() <= bucket_at(start(), 28).secs());
+        }
+
+        #[test]
+        fn a_thin_service_with_one_unlucky_stretch_is_not_an_incident() {
+            // 2 requests per bucket: judged in blocks of 3 buckets (6 requests). A block with
+            // 3 failures out of 6 is a 50% error rate, far over the 15-point rule, but against
+            // a clean baseline of 20 requests it is chance-sized (z squared about 8, under 16).
+            // Only the significance test keeps this out. A real outage is "everything fails"
+            // (see the next test), which passes it.
+            let unlucky = |i: u32| match i {
+                30..=32 => (2, if i == 30 { 2 } else { 1 }, 1_000),
+                _ => (2, 0, 1_000),
+            };
+            let report = analyze(
+                &build(60, &[("a", &unlucky), ("b", &steady(30, 1_000))], &[]),
+                &[],
+            );
+            assert_eq!(report.incident_onset, None, "{:?}", report.notes);
+        }
+
+        #[test]
+        fn a_few_failures_in_a_few_requests_are_not_enough() {
+            // 2 failures out of 5 against 0 of 23: z squared is about 9.9, under 16.
+            assert!(!rate_beats_chance(2, 5, 0, 23));
+            // 5 out of 5 is about 28.
+            assert!(rate_beats_chance(5, 5, 0, 23));
+            // A drop is never a rise.
+            assert!(!rate_beats_chance(0, 50, 10, 100));
+        }
+
+        #[test]
+        fn a_service_that_cannot_be_judged_is_named_with_the_reason() {
+            // 0.5 requests per bucket: 5 in the baseline, under the minimum of 20.
+            let rare = |i: u32| {
+                if i.is_multiple_of(2) {
+                    (1, 0, 1_000)
+                } else {
+                    (0, 0, 0)
+                }
+            };
+            let report = analyze(
+                &build(40, &[("rare", &rare), ("b", &steady(30, 1_000))], &[]),
+                &[],
+            );
+            assert_eq!(
+                report.service(&ServiceId::new("rare")).map(|s| s.status),
+                Some(ServiceStatus::NoBaseline)
+            );
+            assert!(report
+                .notes
+                .iter()
+                .any(|n| n.contains("rare") && n.contains("requests")));
+        }
     }
 
     #[cfg(feature = "synth")]

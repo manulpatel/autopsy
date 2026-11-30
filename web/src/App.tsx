@@ -217,6 +217,15 @@ export function App() {
           <section className="verdict card">
             <div className="verdict-label">CAUSE OF FAILURE</div>
             <div className="verdict-text">{headline}</div>
+            {report.judgement && (
+              <div className="verdict-sub" data-testid="trust">
+                <span className={`pill ${report.judgement.confidence === 'high' ? 'ok' : report.judgement.confidence === 'none' ? 'bad' : 'warn'}`}>
+                  {report.judgement.confidence} confidence
+                </span>{' '}
+                normal = {report.judgement.baseline_buckets * 10} s measured
+                {report.judgement.warmup_skipped > 0 && `, after skipping ${report.judgement.warmup_skipped * 10} s of sparse start`}
+              </div>
+            )}
             <div className="verdict-sub">
               Case file: {fileName} ·{' '}
               <button className="link" onClick={() => { setBytes(null); setBundle(null); setReport(null); setResults(null); setPmText(''); }}>

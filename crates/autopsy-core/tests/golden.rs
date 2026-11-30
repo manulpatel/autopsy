@@ -49,12 +49,13 @@ mod golden {
         ),
     ];
 
-    /// Remove what spec 07 adds (`sites`, and `touches`, `explains` and
-    /// `evidence` on each ranked change), so the rest can be compared with the
-    /// old answer.
+    /// Remove what specs 07 and 09 add (`sites`, `judgement`, and `touches`,
+    /// `explains` and `evidence` on each ranked change), so the rest can be
+    /// compared with the old answer. The golden FILES are not touched.
     fn strip_new_fields(report: &mut Value) {
         if let Some(object) = report.as_object_mut() {
             object.remove("sites");
+            object.remove("judgement");
             if let Some(Value::Array(ranking)) = object.get_mut("ranking") {
                 for entry in ranking {
                     if let Some(entry) = entry.as_object_mut() {
