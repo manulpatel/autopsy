@@ -106,6 +106,13 @@ fn convert_span(span: &Span, service: &str, counts: &mut ConvertCounts) -> Optio
         Ok(id) if id != [0; 8] => Some(id),
         _ => None,
     };
+    // A consumer with no parent is linked to its producer (see `Observation::link`). Take
+    // the first link whose ids are valid; ignore the others (a batch consumer may have many).
+    let link = span.links.iter().find_map(|l| {
+        let trace = <[u8; 16]>::try_from(l.trace_id.as_slice()).ok()?;
+        let id = <[u8; 8]>::try_from(l.span_id.as_slice()).ok()?;
+        (trace != [0; 16] && id != [0; 8]).then_some((trace, id))
+    });
     let kind = match span.kind {
         KIND_SERVER => Kind::Server,
         KIND_CONSUMER => Kind::Consumer,
@@ -127,6 +134,7 @@ fn convert_span(span: &Span, service: &str, counts: &mut ConvertCounts) -> Optio
         trace_id,
         span_id,
         parent_span_id,
+        link,
         // Bucketing is by END time (R3.6): a slow failing request belongs to
         // the moment it failed, not to when it started.
         end_secs: i64::try_from(end / NANOS_PER_SEC).unwrap_or(i64::MAX),
@@ -274,6 +282,32 @@ mod tests {
         assert_eq!(obs[0].parent_span_id, None);
         assert_eq!(obs[1].parent_span_id, None);
         assert_eq!(counts.spans_bad_ids, 0);
+    }
+
+    #[test]
+    fn a_consumer_span_keeps_its_first_valid_link() {
+        use opentelemetry_proto::tonic::trace::v1::span::Link;
+        let link = |trace: Vec<u8>, id: Vec<u8>| Link {
+            trace_id: trace,
+            span_id: id,
+            ..Default::default()
+        };
+        let mut span = good_span();
+        span.kind = KIND_CONSUMER;
+        span.parent_span_id = vec![];
+        span.links = vec![
+            link(vec![0; 16], vec![1; 8]), // all-zero trace id: invalid
+            link(vec![9; 3], vec![1; 8]),  // wrong length
+            link(vec![7; 16], vec![8; 8]), // the first valid one
+            link(vec![6; 16], vec![5; 8]),
+        ];
+        let (obs, _) = to_observations(&request(named("accounting"), vec![span]));
+        assert_eq!(obs[0].link, Some(([7; 16], [8; 8])));
+        // No links: none.
+        let mut plain = good_span();
+        plain.span_id = vec![4; 8];
+        let (obs, _) = to_observations(&request(named("a"), vec![plain]));
+        assert_eq!(obs[0].link, None);
     }
 
     #[test]

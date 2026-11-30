@@ -54,6 +54,12 @@ pub struct Observation {
     pub trace_id: [u8; 16],
     pub span_id: [u8; 8],
     pub parent_span_id: Option<[u8; 8]>,
+    /// For a CONSUMER span with no parent: the producer span it is linked to, as
+    /// (trace id, span id). OpenTelemetry's messaging convention starts a NEW trace for each
+    /// consumed message and LINKS it to the producer instead of making it a child (measured
+    /// on the real demo: `accounting`'s "receive orders" span has `links=1` and no parent),
+    /// so without this the edge checkout -> accounting would never exist.
+    pub link: Option<([u8; 16], [u8; 8])>,
     /// Unix seconds of the span's END (decides the bucket).
     pub end_secs: i64,
     pub latency_us: u64,
@@ -300,10 +306,13 @@ impl Aggregator {
                 traces.pop_last();
             }
         }
-        let Some(parent_id) = span.parent_span_id else {
-            return;
+        // The caller is the parent in the same trace, or, for a consumer that has no
+        // parent, the producer it is linked to (in another trace).
+        let parent_key: SpanKey = match (span.parent_span_id, span.link) {
+            (Some(parent_id), _) => (key.0, parent_id),
+            (None, Some(linked)) if span.kind == Kind::Consumer => linked,
+            _ => return,
         };
-        let parent_key: SpanKey = (key.0, parent_id);
         match self.index.get(&parent_key).cloned() {
             Some(parent_service) if parent_service != span.service => self.record_edge(
                 parent_service,
@@ -734,6 +743,7 @@ mod tests {
             trace_id: [7; 16],
             span_id: [span; 8],
             parent_span_id: parent.map(|p| [p; 8]),
+            link: None,
             end_secs: end,
             latency_us: 1_000,
             is_error: false,
@@ -750,6 +760,85 @@ mod tests {
             reverts: reverts.map(ChangeId::new),
             source: None,
         }
+    }
+
+    // ----- message consumers are linked, not parented (found on the real demo, 2026-11-30) -----
+
+    /// A producer span in trace `trace`, a consumer in its OWN trace (`other`) with a link and no parent.
+    fn producer_and_consumer(
+        consumer_kind: Kind,
+        trace: u8,
+        other: u8,
+    ) -> (Observation, Observation) {
+        let mut producer = obs(0, Kind::Other, 1, None, T0 + 5);
+        producer.trace_id = [trace; 16];
+        let mut consumer = obs(1, consumer_kind, 2, None, T0 + 6);
+        consumer.trace_id = [other; 16];
+        consumer.link = Some(([trace; 16], [1; 8]));
+        (producer, consumer)
+    }
+
+    fn edge_count(agg: &Aggregator) -> u64 {
+        agg.build_bundle()
+            .map_or(0, |b| b.edges().iter().map(|e| e.stats.count()).sum())
+    }
+
+    fn tick() -> Observation {
+        // a later span so the first bucket is complete and exported
+        let mut o = obs(0, Kind::Server, 9, None, T0 + 25);
+        o.trace_id = [99; 16];
+        o
+    }
+
+    #[test]
+    fn a_consumer_linked_to_its_producer_makes_an_edge_whatever_the_arrival_order() {
+        for producer_first in [true, false] {
+            let (producer, consumer) = producer_and_consumer(Kind::Consumer, 5, 6);
+            let mut agg = Aggregator::new(Limits::default());
+            let batch = if producer_first {
+                vec![producer, consumer, tick()]
+            } else {
+                vec![consumer, producer, tick()]
+            };
+            agg.ingest(NOW, batch);
+            assert_eq!(edge_count(&agg), 1, "producer_first = {producer_first}");
+        }
+    }
+
+    #[test]
+    fn only_a_consumer_without_a_parent_uses_its_link() {
+        // A SERVER span with a stray link: not a message consumer, so no edge from the link.
+        let (producer, server) = producer_and_consumer(Kind::Server, 5, 6);
+        let mut agg = Aggregator::new(Limits::default());
+        agg.ingest(NOW, vec![producer, server, tick()]);
+        assert_eq!(edge_count(&agg), 0);
+        // A consumer that HAS a parent uses the parent, not the link.
+        let (producer, mut consumer) = producer_and_consumer(Kind::Consumer, 5, 6);
+        consumer.parent_span_id = Some([77; 8]); // a parent that is never seen
+        let mut agg = Aggregator::new(Limits::default());
+        agg.ingest(NOW, vec![producer, consumer, tick()]);
+        assert_eq!(edge_count(&agg), 0, "the unseen parent wins over the link");
+    }
+
+    #[test]
+    fn a_link_to_a_span_in_the_same_service_is_not_an_edge() {
+        let mut producer = obs(1, Kind::Other, 1, None, T0 + 5);
+        producer.trace_id = [5; 16];
+        let mut consumer = obs(1, Kind::Consumer, 2, None, T0 + 6);
+        consumer.trace_id = [6; 16];
+        consumer.link = Some(([5; 16], [1; 8]));
+        let mut agg = Aggregator::new(Limits::default());
+        agg.ingest(NOW, vec![producer, consumer, tick()]);
+        assert_eq!(edge_count(&agg), 0);
+    }
+
+    #[test]
+    fn a_link_to_a_span_never_seen_waits_and_expires_like_a_missing_parent() {
+        let (_, consumer) = producer_and_consumer(Kind::Consumer, 5, 6);
+        let mut agg = Aggregator::new(Limits::default());
+        agg.ingest(NOW, vec![consumer, tick()]);
+        assert_eq!(edge_count(&agg), 0);
+        assert_eq!(agg.snapshot().sizes.orphans, 1);
     }
 
     // ----- the start of a recording (found on the real demo, 2026-11-30) -----
@@ -1343,6 +1432,7 @@ mod tests {
                     trace_id: [trace_byte; 16],
                     span_id: (i as u64 + 1).to_be_bytes(),
                     parent_span_id: parent_index.map(|p| obs[p].span_id),
+                    link: None,
                     end_secs: T0 + offset,
                     latency_us,
                     is_error,
@@ -1465,6 +1555,7 @@ mod tests {
                     trace_id: [1; 16],
                     span_id: [span; 8],
                     parent_span_id: Some([parent; 8]),
+                    link: None,
                     end_secs: end,
                     latency_us: u64::MAX,
                     is_error,

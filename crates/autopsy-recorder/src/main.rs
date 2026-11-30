@@ -27,7 +27,7 @@ use autopsy_recorder::server::{
 /// loop must not fill the disk: each file is small, but the count is bounded.
 const MAX_SNAPSHOTS: usize = 50;
 
-const USAGE: &str = "usage:\n  autopsy-recorder record [--listen ADDR] [--out FILE] [--queue N] [--retain-buckets N] [--flags FILE [--flag-services FILE]]\n  autopsy-recorder analyze FILE.autopsy [--postmortem FILE.json] [--exclude ID[,ID...]] [--json]";
+const USAGE: &str = "usage:\n  autopsy-recorder mcp --bundle FILE.autopsy      (an AI agent talks to it over stdin/stdout)\n  autopsy-recorder record [--listen ADDR] [--out FILE] [--queue N] [--retain-buckets N] [--flags FILE [--flag-services FILE]]\n  autopsy-recorder analyze FILE.autopsy [--postmortem FILE.json] [--exclude ID[,ID...]] [--json]";
 
 struct Options {
     bundle_path: String,
@@ -39,12 +39,17 @@ struct Options {
 enum Command {
     Analyze(Options),
     Record(Config),
+    /// Serve a bundle to an AI agent over stdio (MCP).
+    Mcp {
+        bundle_path: String,
+    },
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
     match args.next().as_deref() {
         Some("analyze") => parse_analyze(args).map(Command::Analyze),
         Some("record") => parse_record(args).map(Command::Record),
+        Some("mcp") => parse_mcp(args),
         Some("--help" | "-h") | None => Err(USAGE.to_owned()),
         Some(other) => Err(format!("unknown command: {other}\n{USAGE}")),
     }
@@ -94,6 +99,20 @@ fn parse_record(mut args: impl Iterator<Item = String>) -> Result<Config, String
     })
 }
 
+fn parse_mcp(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let mut bundle_path = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bundle" => bundle_path = Some(args.next().ok_or("--bundle needs a file")?),
+            other => return Err(format!("unknown argument: {other}\n{USAGE}")),
+        }
+    }
+    Ok(Command::Mcp {
+        bundle_path: bundle_path
+            .ok_or_else(|| format!("mcp needs --bundle FILE.autopsy\n{USAGE}"))?,
+    })
+}
+
 fn parse_analyze(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut bundle_path = None;
     let mut postmortem_path = None;
@@ -132,6 +151,7 @@ async fn main() -> Result<()> {
     match parse_args(std::env::args().skip(1)) {
         Ok(Command::Analyze(options)) => run_analyze(&options),
         Ok(Command::Record(config)) => run_record(config).await,
+        Ok(Command::Mcp { bundle_path }) => run_mcp(&bundle_path).await,
         Err(message) => bail!("{message}"),
     }
 }
@@ -155,6 +175,31 @@ fn run_analyze(options: &Options) -> Result<()> {
             print_claims(results);
         }
     }
+    Ok(())
+}
+
+/// Serve a bundle to an AI agent over stdio. Stdout carries ONLY protocol messages;
+/// everything we want to say goes to stderr.
+async fn run_mcp(bundle_path: &str) -> Result<()> {
+    let bytes =
+        std::fs::read(bundle_path).with_context(|| format!("could not read {bundle_path}"))?;
+    let bundle =
+        decode(&bytes).with_context(|| format!("{bundle_path} is not a valid .autopsy bundle"))?;
+    let name = std::path::Path::new(bundle_path).file_name().map_or_else(
+        || bundle_path.to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let server = autopsy_recorder::mcp::Server::new(bundle, &name);
+    eprintln!("autopsy mcp: serving {name} on stdin/stdout (read-only; Ctrl-D or closing the pipe ends it)");
+    // A blocking loop on stdin must not run on an async worker thread.
+    tokio::task::spawn_blocking(move || {
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        autopsy_recorder::mcp::serve(&server, stdin.lock(), stdout.lock())
+    })
+    .await
+    .context("the MCP session task failed")?
+    .context("the MCP session failed")?;
     Ok(())
 }
 

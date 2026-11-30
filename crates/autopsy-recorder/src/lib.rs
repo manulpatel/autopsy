@@ -17,5 +17,6 @@ pub mod aggregate;
 pub mod config;
 pub mod export;
 pub mod flags;
+pub mod mcp;
 pub mod otlp;
 pub mod server;
