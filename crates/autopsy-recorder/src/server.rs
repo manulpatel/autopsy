@@ -9,7 +9,8 @@
 //! possible: method/path (axum) -> content type -> content encoding -> body
 //! size -> gunzip size -> protobuf decode -> convert -> `try_send`.
 use std::io::Read;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,7 +31,7 @@ use tokio::task::JoinHandle;
 
 use crate::aggregate::{Aggregator, ChangeDraft, ChangeError, Observation, Snapshot};
 use crate::config::{ConfigError, Limits};
-use crate::export::ExportError;
+use crate::export::{write_bundle, ExportError};
 use crate::otlp::{decode_request, to_observations, ConvertCounts};
 
 const PROTOBUF: &str = "application/x-protobuf";
@@ -64,6 +65,12 @@ pub enum Msg {
         draft: ChangeDraft,
         reply: oneshot::Sender<Result<ChangeEvent, ChangeError>>,
     },
+    /// Build the bundle of everything recorded so far and KEEP RUNNING. The
+    /// aggregator reads its statistics (`build_bundle` takes `&self`), so the
+    /// compiler guarantees that taking a snapshot changes none of them.
+    Snapshot {
+        reply: oneshot::Sender<Result<Bundle, ExportError>>,
+    },
     /// Stop after everything queued before it, and answer with the bundle.
     Finish {
         reply: oneshot::Sender<Result<Bundle, ExportError>>,
@@ -84,6 +91,7 @@ pub struct HandlerCounters {
     rejected_unsupported: AtomicU64,
     rejected_too_large: AtomicU64,
     failed_internal: AtomicU64,
+    snapshots_written: AtomicU64,
 }
 
 /// A plain copy of `HandlerCounters`, for `/status` and tests.
@@ -96,6 +104,7 @@ pub struct HandlerSnapshot {
     pub rejected_unsupported: u64,
     pub rejected_too_large: u64,
     pub failed_internal: u64,
+    pub snapshots_written: u64,
 }
 
 impl HandlerCounters {
@@ -109,12 +118,80 @@ impl HandlerCounters {
             rejected_unsupported: read(&self.rejected_unsupported),
             rejected_too_large: read(&self.rejected_too_large),
             failed_internal: read(&self.failed_internal),
+            snapshots_written: read(&self.snapshots_written),
         }
     }
 }
 
 fn bump(counter: &AtomicU64) {
     counter.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Where snapshots go, and the two limits on them (spec 08, SNAP).
+///
+/// The file name is built HERE from `--out`; a request never supplies a path, so a
+/// caller cannot make the recorder write anywhere it likes.
+#[derive(Debug)]
+pub struct SnapshotTarget {
+    dir: PathBuf,
+    stem: String,
+    max_files: usize,
+    /// One snapshot at a time: encoding and writing a bundle takes tens of milliseconds.
+    busy: AtomicBool,
+    written: AtomicU64,
+}
+
+impl SnapshotTarget {
+    /// `incident.autopsy` gives files like `incident.snapshot-1700000000-1.autopsy`
+    /// next to it.
+    pub fn from_out(out: &Path, max_files: usize) -> Self {
+        let dir = out
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        let name = out.file_name().map_or_else(
+            || "incident".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let stem = name.strip_suffix(".autopsy").unwrap_or(&name).to_owned();
+        Self {
+            dir,
+            stem,
+            max_files,
+            busy: AtomicBool::new(false),
+            written: AtomicU64::new(0),
+        }
+    }
+
+    fn path_for(&self, now_secs: i64, number: u64) -> PathBuf {
+        self.dir.join(format!(
+            "{}.snapshot-{now_secs}-{number}.autopsy",
+            self.stem
+        ))
+    }
+}
+
+/// Clears the "a snapshot is running" flag when it goes out of scope.
+///
+/// `Drop` runs on EVERY way out of the handler: success, an early `?`, and the
+/// handler's future being dropped when a client hangs up. Clearing the flag by hand
+/// at the end would be skipped by an early return, and every later snapshot would be
+/// refused for ever.
+struct BusyGuard<'a>(&'a AtomicBool);
+
+impl<'a> BusyGuard<'a> {
+    /// `None` if a snapshot is already running.
+    fn take(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Everything a handler needs. Cloned per request: cloning a `Sender`, an
@@ -126,9 +203,17 @@ pub struct AppState {
     snapshot: watch::Receiver<Snapshot>,
     limits: Arc<Limits>,
     clock: Clock,
+    snapshots: Option<Arc<SnapshotTarget>>,
 }
 
 impl AppState {
+    /// Turn on `POST /snapshot`, writing next to `out`. Without this call the
+    /// endpoint answers 409 ("snapshots are off"), so tests and embedders opt in.
+    pub fn with_snapshots(mut self, out: &Path, max_files: usize) -> Self {
+        self.snapshots = Some(Arc::new(SnapshotTarget::from_out(out, max_files)));
+        self
+    }
+
     pub fn counters(&self) -> HandlerSnapshot {
         self.counters.snapshot()
     }
@@ -174,6 +259,7 @@ pub fn new_state(
         snapshot,
         limits: Arc::new(limits),
         clock,
+        snapshots: None,
     };
     Ok((state, rx, aggregator, snapshot_tx))
 }
@@ -213,6 +299,10 @@ pub async fn run_aggregator(
                 // The handler may have timed out and gone: ignore a failed send.
                 let _ = reply.send(aggregator.add_change(received_at_secs, draft));
             }
+            Msg::Snapshot { reply } => {
+                // The requester may have gone: ignore a failed send.
+                let _ = reply.send(aggregator.build_bundle());
+            }
             Msg::Finish { reply } => {
                 let _ = reply.send(aggregator.build_bundle());
                 snapshot_tx.send_replace(aggregator.snapshot());
@@ -228,6 +318,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/traces", post(traces))
         .route("/changes", post(changes))
+        .route("/snapshot", post(snapshot))
         .route("/status", get(status))
         .with_state(state)
 }
@@ -434,6 +525,103 @@ async fn handle_change(
             "the recorder already holds {max} changes"
         ))),
         Ok(Ok(Err(error @ ChangeError::Invalid(_)))) => Err(Reject::BadRequest(error.to_string())),
+    }
+}
+
+/// What `POST /snapshot` answers.
+#[derive(Serialize)]
+struct SnapshotSummary {
+    path: String,
+    window_start: i64,
+    window_end: i64,
+    buckets: u32,
+    changes: usize,
+}
+
+async fn snapshot(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
+    bump(&state.counters.requests);
+    match handle_snapshot(&state, &headers, body).await {
+        Ok(summary) => match serde_json::to_vec(&summary) {
+            Ok(json) => {
+                bump(&state.counters.accepted);
+                ([(CONTENT_TYPE, JSON)], json).into_response()
+            }
+            Err(_) => {
+                Reject::Internal("could not encode the answer").into_response(&state.counters)
+            }
+        },
+        Err(reject) => reject.into_response(&state.counters),
+    }
+}
+
+async fn handle_snapshot(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<SnapshotSummary, Reject> {
+    let Some(target) = state.snapshots.as_ref() else {
+        return Err(Reject::Conflict(
+            "snapshots are off (the recorder was started without an output path)".to_owned(),
+        ));
+    };
+    // Same rule as `/changes`: only application/json, so a web page in the browser
+    // cannot make the recorder write files. The body itself is read and ignored,
+    // which lets an alert webhook (whose body is its own JSON) call this endpoint.
+    if media_type(headers).as_deref() != Some(JSON) {
+        return Err(Reject::Unsupported("send application/json"));
+    }
+    read_body(headers, body, state.limits.max_change_body_bytes).await?;
+    let written = target.written.load(Ordering::Acquire);
+    if usize::try_from(written).unwrap_or(usize::MAX) >= target.max_files {
+        return Err(Reject::Conflict(format!(
+            "this recorder already wrote {} snapshots (the limit); restart it or raise the limit",
+            target.max_files
+        )));
+    }
+    let Some(_guard) = BusyGuard::take(&target.busy) else {
+        return Err(Reject::Conflict(
+            "another snapshot is being written".to_owned(),
+        ));
+    };
+    let (reply, answer) = oneshot::channel();
+    // `try_send` like everywhere else: a full queue is a 503, not a wait.
+    match state.tx.try_send(Msg::Snapshot { reply }) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => return Err(Reject::Overloaded),
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            return Err(Reject::Internal("recorder is stopping"))
+        }
+    }
+    // The aggregator answers right after the batches queued before this message,
+    // so this wait is bounded by the queue (at most `queue_capacity` batches).
+    let bundle = match answer.await {
+        Ok(Ok(bundle)) => bundle,
+        Ok(Err(error @ ExportError::NothingRecorded)) => {
+            return Err(Reject::Conflict(error.to_string()))
+        }
+        Ok(Err(_)) => return Err(Reject::Internal("could not build the bundle")),
+        Err(_) => return Err(Reject::Internal("recorder is stopping")),
+    };
+    let path = target.path_for((state.clock)(), written + 1);
+    let summary = SnapshotSummary {
+        path: path.display().to_string(),
+        window_start: bundle.window().start.secs(),
+        window_end: bundle.window().end.secs(),
+        buckets: bundle.window().bucket_count(),
+        changes: bundle.changes().len(),
+    };
+    // Encoding (JSON, gzip) and the file write are blocking work. Done on a worker
+    // thread of the async runtime they would stall every request scheduled on it.
+    // `move` gives the closure ownership of the bundle and path: it may outlive this
+    // handler, so it cannot borrow from it.
+    let outcome = tokio::task::spawn_blocking(move || write_bundle(&path, &bundle)).await;
+    match outcome {
+        Ok(Ok(())) => {
+            target.written.fetch_add(1, Ordering::AcqRel);
+            bump(&state.counters.snapshots_written);
+            Ok(summary)
+        }
+        Ok(Err(_)) | Err(_) => Err(Reject::Internal("could not write the snapshot file")),
     }
 }
 

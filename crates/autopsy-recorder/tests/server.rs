@@ -391,3 +391,319 @@ async fn finish_with_nothing_recorded_is_an_error() {
     let (state, _) = running(Limits::default());
     assert!(state.finish().await.is_err());
 }
+
+// ----- POST /snapshot (spec 08, SNAP) -----
+
+/// A temp folder that is removed at the end of the test.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("autopsy-snap-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        Self(dir)
+    }
+
+    fn out(&self) -> std::path::PathBuf {
+        self.0.join("incident.autopsy")
+    }
+
+    fn snapshot_files(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&self.0)
+            .expect("read dir")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".snapshot-"))
+            .collect();
+        names.sort();
+        names
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn snapshot_request() -> Request<Body> {
+    post(
+        "/snapshot",
+        "application/json",
+        None,
+        b"{\"alert\":\"firing\"}".to_vec(),
+    )
+}
+
+/// Spans of one service ending at each second in `ends`, one span per second.
+fn spans_at(service: &str, ends: &[u64], first_id: u8) -> Vec<u8> {
+    let spans = ends
+        .iter()
+        .enumerate()
+        .map(|(i, end)| {
+            let id = first_id.wrapping_add(u8::try_from(i).unwrap_or(0));
+            span(id, id, None, *end, 20, i % 4 == 0)
+        })
+        .collect();
+    encode(&request(service, spans))
+}
+
+async fn send_spans(app: &Router, body: Vec<u8>) {
+    let response = send(
+        app,
+        post("/v1/traces", "application/x-protobuf", None, body),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+/// Wait until the aggregator has taken `n` span requests (the channel is asynchronous).
+async fn settle(state: &AppState) {
+    // A snapshot or finish message goes through the same queue, so a short pause is
+    // enough for earlier batches to be processed in these small tests.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let _ = state;
+}
+
+#[tokio::test]
+async fn a_snapshot_writes_a_file_that_decodes_and_the_recorder_keeps_recording() {
+    let dir = TempDir::new("basic");
+    let (state, _task) = spawn_recorder(Limits::default(), clock()).expect("valid");
+    let state = state.with_snapshots(&dir.out(), 50);
+    let app = router(state.clone());
+    // Spans in three buckets: the newest bucket is not exported (it is still filling).
+    send_spans(
+        &app,
+        spans_at("payment", &[1_700_000_050, 1_700_000_060, 1_700_000_072], 1),
+    )
+    .await;
+    settle(&state).await;
+    let response = send(&app, snapshot_request()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
+    let summary: serde_json::Value = serde_json::from_str(&text(response).await).expect("json");
+    let path = summary["path"].as_str().expect("path");
+    assert!(
+        path.ends_with("incident.snapshot-1700000100-1.autopsy"),
+        "unexpected name: {path}"
+    );
+    assert_eq!(summary["buckets"], 2);
+    let bytes = std::fs::read(path).expect("file exists");
+    assert!(autopsy_core::Bundle::decode(&bytes).is_ok());
+    assert_eq!(dir.snapshot_files().len(), 1);
+    assert_eq!(state.counters().snapshots_written, 1);
+    // Still recording: more spans are accepted, and a final bundle covers them.
+    send_spans(
+        &app,
+        spans_at("payment", &[1_700_000_083, 1_700_000_095], 40),
+    )
+    .await;
+    let bundle = state.finish().await.expect("final bundle");
+    assert!(bundle.window().bucket_count() >= 4);
+}
+
+/// The key property: a snapshot neither changes nor loses data. Every series entry of
+/// the snapshot equals the same entry of the final bundle.
+#[tokio::test]
+async fn every_bucket_of_a_snapshot_equals_the_same_bucket_of_the_final_bundle() {
+    let dir = TempDir::new("equal");
+    let (state, _task) = spawn_recorder(Limits::default(), clock()).expect("valid");
+    let state = state.with_snapshots(&dir.out(), 50);
+    let app = router(state.clone());
+    let early: Vec<u64> = (0..30).map(|i| 1_700_000_040 + i * 2).collect(); // buckets 40..90
+    send_spans(&app, spans_at("payment", &early, 1)).await;
+    send_spans(&app, spans_at("cart", &early, 100)).await;
+    settle(&state).await;
+    let response = send(&app, snapshot_request()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let summary: serde_json::Value = serde_json::from_str(&text(response).await).expect("json");
+    let snap = autopsy_core::Bundle::decode(
+        &std::fs::read(summary["path"].as_str().expect("path")).expect("read"),
+    )
+    .expect("decode");
+    // Later spans only (buckets 100 and after), then the final bundle.
+    let later: Vec<u64> = (0..12).map(|i| 1_700_000_100 + i * 3).collect();
+    send_spans(&app, spans_at("payment", &later, 200)).await;
+    let last = state.finish().await.expect("final");
+    assert!(!snap.series().is_empty());
+    for entry in snap.series() {
+        let same = last
+            .series()
+            .iter()
+            .find(|e| e.service == entry.service && e.bucket == entry.bucket)
+            .expect("the final bundle has the snapshot's bucket");
+        assert_eq!(
+            same.stats, entry.stats,
+            "bucket {:?} of {:?}",
+            entry.bucket, entry.service
+        );
+    }
+    assert!(last.window().end > snap.window().end);
+}
+
+#[tokio::test]
+async fn a_snapshot_with_nothing_recorded_is_a_409_and_the_next_one_still_works() {
+    let dir = TempDir::new("empty");
+    let (state, _task) = spawn_recorder(Limits::default(), clock()).expect("valid");
+    let state = state.with_snapshots(&dir.out(), 50);
+    let app = router(state.clone());
+    let nothing = send(&app, snapshot_request()).await;
+    assert_eq!(nothing.status(), StatusCode::CONFLICT);
+    assert!(dir.snapshot_files().is_empty());
+    // The failed request must not leave the "busy" flag set (the RAII guard).
+    send_spans(
+        &app,
+        spans_at("payment", &[1_700_000_050, 1_700_000_064, 1_700_000_072], 1),
+    )
+    .await;
+    settle(&state).await;
+    let again = send(&app, snapshot_request()).await;
+    assert_eq!(again.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_snapshot_needs_json_and_a_json_body_is_ignored_even_when_it_is_junk() {
+    let dir = TempDir::new("types");
+    let (state, _task) = spawn_recorder(Limits::default(), clock()).expect("valid");
+    let state = state.with_snapshots(&dir.out(), 50);
+    let app = router(state.clone());
+    send_spans(
+        &app,
+        spans_at("payment", &[1_700_000_050, 1_700_000_064, 1_700_000_072], 1),
+    )
+    .await;
+    settle(&state).await;
+    // What an HTML form can send cross-site: refused.
+    for content_type in [
+        "text/plain",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data",
+    ] {
+        let r = send(&app, post("/snapshot", content_type, None, b"x".to_vec())).await;
+        assert_eq!(
+            r.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{content_type}"
+        );
+    }
+    // Any JSON body is accepted and ignored: an alert webhook has its own shape.
+    let hook = post(
+        "/snapshot",
+        "application/json",
+        None,
+        b"[1,2,{\"x\":\"y\"}] not even json".to_vec(),
+    );
+    assert_eq!(send(&app, hook).await.status(), StatusCode::OK);
+    // Over 64 KiB: refused.
+    let big = post("/snapshot", "application/json", None, vec![b' '; 70 * 1024]);
+    assert_eq!(
+        send(&app, big).await.status(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[tokio::test]
+async fn a_request_cannot_choose_where_the_file_goes() {
+    let dir = TempDir::new("path");
+    let (state, _task) = spawn_recorder(Limits::default(), clock()).expect("valid");
+    let state = state.with_snapshots(&dir.out(), 50);
+    let app = router(state.clone());
+    send_spans(
+        &app,
+        spans_at("payment", &[1_700_000_050, 1_700_000_064, 1_700_000_072], 1),
+    )
+    .await;
+    settle(&state).await;
+    let evil = post(
+        "/snapshot",
+        "application/json",
+        None,
+        b"{\"path\":\"/tmp/evil.autopsy\",\"out\":\"/etc/x\"}".to_vec(),
+    );
+    let response = send(&app, evil).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!std::path::Path::new("/tmp/evil.autopsy").exists());
+    assert_eq!(dir.snapshot_files().len(), 1);
+}
+
+#[tokio::test]
+async fn at_most_the_configured_number_of_snapshots_are_written() {
+    let dir = TempDir::new("cap");
+    let (state, _task) = spawn_recorder(Limits::default(), clock()).expect("valid");
+    let state = state.with_snapshots(&dir.out(), 2);
+    let app = router(state.clone());
+    send_spans(
+        &app,
+        spans_at("payment", &[1_700_000_050, 1_700_000_064, 1_700_000_072], 1),
+    )
+    .await;
+    settle(&state).await;
+    let statuses: Vec<u16> = {
+        let mut v = Vec::new();
+        for _ in 0..3 {
+            v.push(send(&app, snapshot_request()).await.status().as_u16());
+        }
+        v
+    };
+    assert_eq!(statuses, vec![200, 200, 409]);
+    assert_eq!(dir.snapshot_files().len(), 2);
+}
+
+#[tokio::test]
+async fn without_an_output_path_snapshots_are_off() {
+    let (_, app) = running(Limits::default());
+    let response = send(&app, snapshot_request()).await;
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    assert!(text(response).await.contains("snapshots are off"));
+}
+
+#[tokio::test]
+async fn a_full_queue_gives_503_to_a_snapshot_and_a_second_snapshot_at_once_gives_409() {
+    let dir = TempDir::new("busy");
+    let limits = Limits {
+        queue_capacity: 2,
+        ..Limits::default()
+    };
+    // No consumer: the first snapshot is queued and then waits for an answer that
+    // never comes, which is exactly "a snapshot is being written".
+    let (state, mut rx, _aggregator, _watch) = new_state(limits, clock()).expect("valid");
+    let state = state.with_snapshots(&dir.out(), 50);
+    let app = router(state.clone());
+    let first = {
+        let app = app.clone();
+        tokio::spawn(async move { send(&app, snapshot_request()).await.status() })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // A second one while the first is waiting: refused, not queued. The timeout turns a
+    // missing busy check into a failing test instead of a hang (the second request would
+    // wait for an answer that never comes).
+    let second = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        send(&app, snapshot_request()),
+    )
+    .await
+    .expect("the second snapshot must be refused at once, not queued");
+    assert_eq!(second.status(), StatusCode::CONFLICT);
+    // Free the first: dropping the receiver drops its reply handle, so it fails cleanly
+    // with 500, and the busy flag is cleared by the guard.
+    assert!(matches!(rx.try_recv(), Ok(Msg::Snapshot { .. })));
+    drop(rx);
+    assert_eq!(
+        first.await.expect("task"),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+
+    // A full queue gives 503 to a snapshot like to any other request.
+    let limits = Limits {
+        queue_capacity: 1,
+        ..Limits::default()
+    };
+    let (state, _rx, _aggregator, _watch) = new_state(limits, clock()).expect("valid");
+    let state = state.with_snapshots(&dir.out(), 50);
+    let app = router(state.clone());
+    send_spans(&app, good_body()).await; // fills the only slot
+    let full = send(&app, snapshot_request()).await;
+    assert_eq!(full.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(full.headers()[header::RETRY_AFTER], "1");
+}

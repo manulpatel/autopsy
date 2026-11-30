@@ -20,6 +20,10 @@ use autopsy_recorder::config::{Config, Limits, DEFAULT_LISTEN};
 use autopsy_recorder::export::write_bundle;
 use autopsy_recorder::server::{router, spawn_recorder, system_clock};
 
+/// Most snapshot files one run may write (spec 08, SNAP-5). A webhook that fires in a
+/// loop must not fill the disk: each file is small, but the count is bounded.
+const MAX_SNAPSHOTS: usize = 50;
+
 const USAGE: &str = "usage:\n  autopsy-recorder record [--listen ADDR] [--out FILE] [--queue N] [--retain-buckets N]\n  autopsy-recorder analyze FILE.autopsy [--postmortem FILE.json] [--exclude ID[,ID...]] [--json]";
 
 struct Options {
@@ -189,6 +193,7 @@ async fn run_record(config: Config) -> Result<()> {
         }
     }
     let (state, aggregator_task) = spawn_recorder(config.limits.clone(), system_clock())?;
+    let state = state.with_snapshots(&config.out, MAX_SNAPSHOTS);
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("could not listen on {}", config.listen))?;
@@ -199,7 +204,7 @@ async fn run_record(config: Config) -> Result<()> {
         );
     }
     eprintln!(
-        "recording on http://{}  (traces: POST /v1/traces, changes: POST /changes, counters: GET /status)\nCtrl-C stops and writes {}",
+        "recording on http://{}  (traces: POST /v1/traces, changes: POST /changes, bundle without stopping: POST /snapshot, counters: GET /status)\nCtrl-C or SIGTERM stops and writes {}",
         config.listen,
         config.out.display()
     );
