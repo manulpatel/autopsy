@@ -235,17 +235,30 @@ with no service is skipped once with a warning. `POST /changes` refuses
 | Derived deploys only fill the room left | refuse changes earlier | Recorded changes always win; export cannot fail | An hour of recording lost at Ctrl-C |
 | `source` optional and skipped when absent | required field, or bundle version 2 | Old bundles and golden files stay byte-identical | Every sample and golden file changes |
 
-## Open questions for review
-1. **D-Q1, rollbacks from versions.** As designed, a return to an older
-   version (3.1.1 back to 3.1.0) is not seen, because 3.1.0's earliest time is
-   still the start of the recording.
-   - (a) Leave it out now (recommended). The demo cannot produce a real failure
-     tied to a version label, so rollback evidence could only be tested on labels.
-   - (b) Also keep the latest time per version. If an older version is still
-     seen more than 30 s after a newer one stopped, add a rollback change that
-     `reverts` that deploy. About 1 more hour.
-2. **F-Q1, flag source.** File (recommended, above) or OFREP as the plan said?
-3. **Snapshot file name.** `incident.snapshot-1764432000-1.autopsy` next to `--out`. OK?
+## Decisions on the open questions (2026-11-30)
+Chosen for a tool a team could actually run, not for the demo alone.
+1. **D-Q1, rollbacks from versions: INCLUDED, labelled a heuristic.** Real teams
+   roll back far more often than they hope, and a tool that records deploys but
+   not rollbacks tells half the story. Keep, per (service, version), both the
+   earliest and the LATEST end time. When a version that is older than the
+   current one is still seen more than 30 s after a newer version first
+   appeared, and the newer version is no longer seen, record a rollback change
+   (`kind: deploy`, `source: trace_version`, description
+   `"<service>: <newer> -> <older> (rollback)"`) with `reverts` pointing at the
+   deploy of the newer version. Built after the core of R2, R3 and R11; if time
+   is short it is the first part of spec 08 to be cut and is documented as a limit.
+2. **F-Q1, flag source: a small `FlagSource` interface, with the FILE source
+   built now.** The file source is real: flagd in file mode, a Kubernetes
+   ConfigMap mounted as a flag file, and the OpenFeature Operator all use the
+   same JSON format. Anything else (LaunchDarkly-style SaaS, other flag tools)
+   uses `POST /changes` from a webhook or a CI step, which already exists. An
+   OFREP source stays a documented next step (it needs an HTTP client, and it
+   misses targeting-rule edits). The point: the diff and revert logic in
+   `flags.rs` never knows where a setting came from.
+3. **Snapshot file name:** `<stem>.snapshot-<unix secs>-<n>.autopsy`, as proposed.
+4. **Cut order inside the spec, first to go:** rollbacks, then deploy detection
+   (R11), then the snapshot cap and 409 details; the file watcher (R3) and the
+   snapshot endpoint (R2) are the last to go.
 
 ## To verify on the real demo (R4)
 - flagd-ui writes `src/flagd/demo.flagd.json`. Likely: compose mounts the same
