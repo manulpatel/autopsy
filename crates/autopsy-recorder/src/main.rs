@@ -140,19 +140,45 @@ fn run_analyze(options: &Options) -> Result<()> {
     Ok(())
 }
 
-/// Wait for the first Ctrl-C. A second one exits at once without writing.
+/// Wait for a request to stop: Ctrl-C (SIGINT) or SIGTERM.
+///
+/// SIGTERM matters as much as Ctrl-C: it is what `docker stop`, systemd and
+/// Kubernetes send. Without a handler the process dies at once and the whole
+/// recording is lost, which is the one thing a flight recorder must not do.
+/// On a second signal we exit without writing (a stuck drain must be killable).
 async fn first_ctrl_c() {
+    wait_for_stop_signal().await;
+    eprintln!("\nstop requested: draining the queue and writing the file (send the signal again to quit without writing)");
+    tokio::spawn(async {
+        wait_for_stop_signal().await;
+        eprintln!("second stop signal: exiting without writing");
+        std::process::exit(130);
+    });
+}
+
+/// Returns when SIGINT or SIGTERM arrives. If signals cannot be installed it
+/// never returns, so a failed setup cannot trigger a shutdown by accident.
+#[cfg(unix)]
+async fn wait_for_stop_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let (Ok(mut interrupt), Ok(mut terminate)) = (
+        signal(SignalKind::interrupt()),
+        signal(SignalKind::terminate()),
+    ) else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_stop_signal() {
     if tokio::signal::ctrl_c().await.is_err() {
-        // No signal support: never trigger a shutdown by accident.
         std::future::pending::<()>().await;
     }
-    eprintln!("\nCtrl-C: stopping, draining the queue, writing the file (Ctrl-C again to quit without writing)");
-    tokio::spawn(async {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("second Ctrl-C: exiting without writing");
-            std::process::exit(130);
-        }
-    });
 }
 
 async fn run_record(config: Config) -> Result<()> {
