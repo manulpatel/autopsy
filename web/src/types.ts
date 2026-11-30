@@ -140,6 +140,8 @@ export interface BundleJson {
     description: string;
     /** The earlier change this one undoes. Absent when it undoes nothing. */
     reverts?: string;
+    /** Where the change came from. Absent: unknown (older bundles). */
+    source?: 'manual' | 'flag_watcher' | 'trace_version';
   }[];
 }
 

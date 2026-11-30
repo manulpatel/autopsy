@@ -396,6 +396,7 @@ mod tests {
             kind: ChangeKind::Deploy,
             description: "test change".to_owned(),
             reverts: None,
+            source: None,
         }
     }
 

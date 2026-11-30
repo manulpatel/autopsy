@@ -123,6 +123,7 @@ pub fn arb_parts() -> impl Strategy<Value = Parts> {
                         kind: ChangeKind::Deploy,
                         description: format!("change {id_number}"),
                         reverts: None,
+                        source: None,
                     })
                     .collect();
                 add_reverts(&mut changes, &revert_flags);
@@ -191,6 +192,7 @@ pub fn sample_bundle() -> Bundle {
         kind: ChangeKind::FeatureFlag,
         description: "paymentFailure: off -> on".to_owned(),
         reverts: None,
+        source: None,
     }];
     let window = Window {
         start: bucket(0),

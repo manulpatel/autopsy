@@ -14,8 +14,8 @@ use autopsy_core::bundle::{
     EdgeEntry, ExemplarEntry, SeriesEntry, Window, MAX_EXEMPLARS_PER_ENTRY, MAX_NAME_BYTES,
 };
 use autopsy_core::{
-    BucketTs, Bundle, ChangeEvent, ChangeId, ChangeKind, EdgeKey, RedStats, ServiceId, TraceId,
-    ValidationError, BUCKET_SECS,
+    BucketTs, Bundle, ChangeEvent, ChangeId, ChangeKind, ChangeSource, EdgeKey, RedStats,
+    ServiceId, TraceId, ValidationError, BUCKET_SECS,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -128,6 +128,10 @@ pub struct ChangeDraft {
     pub description: String,
     #[serde(default)]
     pub reverts: Option<ChangeId>,
+    /// `manual` or `flag_watcher`. A change posted by hand without it is `manual`.
+    /// `trace_version` is refused: only the recorder itself derives those.
+    #[serde(default)]
+    pub source: Option<ChangeSource>,
 }
 
 /// Why a change was refused.
@@ -139,7 +143,13 @@ pub enum ChangeError {
     /// The cap on stored changes is reached.
     #[error("the recorder already holds {max} changes")]
     Full { max: usize },
+    /// The id or the source belongs to changes the recorder derives from the traces.
+    #[error("ids starting with \"dep-\" and the source \"trace_version\" are reserved for deploys the recorder detects itself")]
+    Reserved,
 }
+
+/// Change ids starting with this are reserved for deploys derived from the traces.
+pub const RESERVED_ID_PREFIX: &str = "dep-";
 
 /// Owns every statistic. See the module docs.
 #[derive(Debug)]
@@ -452,6 +462,16 @@ impl Aggregator {
                 max: self.limits.max_changes,
             });
         }
+        // Changes derived from the traces are made by the recorder itself at export
+        // (spec 08, DEP). A poster may not claim that source, or take the `dep-` ids.
+        if draft.source == Some(ChangeSource::TraceVersion)
+            || draft
+                .id
+                .as_ref()
+                .is_some_and(|id| id.as_str().starts_with(RESERVED_ID_PREFIX))
+        {
+            return Err(ChangeError::Reserved);
+        }
         let id = match draft.id {
             Some(id) => id,
             None => self.next_free_change_id(),
@@ -465,6 +485,7 @@ impl Aggregator {
             kind: draft.kind,
             description: draft.description,
             reverts: draft.reverts,
+            source: Some(draft.source.unwrap_or(ChangeSource::Manual)),
         };
         change.validate()?;
         if self.changes.iter().any(|c| c.id == change.id) {
@@ -634,6 +655,7 @@ mod tests {
             kind: ChangeKind::FeatureFlag,
             description: "flag on".to_owned(),
             reverts: reverts.map(ChangeId::new),
+            source: None,
         }
     }
 

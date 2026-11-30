@@ -873,6 +873,7 @@ fn build_changes(
             kind: draft.kind,
             description: draft.text,
             reverts: draft.reverts_step.and_then(|k| true_ids.get(k).cloned()),
+            source: None,
         })
         .collect();
 

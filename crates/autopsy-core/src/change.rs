@@ -36,6 +36,20 @@ pub enum ChangeKind {
     Other,
 }
 
+/// Where a change event came from. Absent means "unknown" (every bundle written
+/// before this field existed). It is evidence about the evidence: a change that
+/// a watcher saw on its own is more trustworthy than one somebody typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeSource {
+    /// Posted by a person or a script (`POST /changes`).
+    Manual,
+    /// Noticed by the recorder's flag watcher in a flag file.
+    FlagWatcher,
+    /// Derived from a new `service.version` seen on the traces.
+    TraceVersion,
+}
+
 /// Something that was altered at a moment in time.
 ///
 /// Fields are public because this is plain data; `Bundle::new` checks the
@@ -59,6 +73,11 @@ pub struct ChangeEvent {
     /// byte-identical to the old format, so the format version stays 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverts: Option<ChangeId>,
+    /// Where this change came from. Left out of the JSON when unknown, so bundles
+    /// and golden files written before the field existed stay byte-identical and
+    /// the format version stays 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<ChangeSource>,
 }
 
 impl ChangeEvent {
@@ -158,6 +177,7 @@ mod tests {
             kind: ChangeKind::Deploy,
             description: "x".to_owned(),
             reverts: None,
+            source: None,
         }
     }
 
@@ -232,6 +252,7 @@ mod tests {
             kind: ChangeKind::FeatureFlag,
             description: "paymentFailure: on -> off".to_owned(),
             reverts: reverts.map(ChangeId::new),
+            source: None,
         }
     }
 

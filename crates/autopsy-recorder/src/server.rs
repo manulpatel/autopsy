@@ -524,7 +524,9 @@ async fn handle_change(
         Ok(Ok(Err(ChangeError::Full { max }))) => Err(Reject::Conflict(format!(
             "the recorder already holds {max} changes"
         ))),
-        Ok(Ok(Err(error @ ChangeError::Invalid(_)))) => Err(Reject::BadRequest(error.to_string())),
+        Ok(Ok(Err(error @ (ChangeError::Invalid(_) | ChangeError::Reserved)))) => {
+            Err(Reject::BadRequest(error.to_string()))
+        }
     }
 }
 

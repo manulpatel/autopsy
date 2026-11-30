@@ -29,7 +29,7 @@ mod test_support;
 
 pub use analysis::{analyze, Report};
 pub use bundle::{Bundle, EdgeEntry, ExemplarEntry, SeriesEntry, Window, BUNDLE_FORMAT_VERSION};
-pub use change::{ChangeEvent, ChangeId, ChangeKind, TraceId};
+pub use change::{ChangeEvent, ChangeId, ChangeKind, ChangeSource, TraceId};
 pub use claims::{check_postmortem, parse_postmortem, Postmortem};
 pub use codec::{decode, decode_with_limit, encode, to_json_pretty, MAX_DECOMPRESSED_BYTES};
 pub use error::{BundleError, ValidationError};

@@ -36,6 +36,7 @@ const FLAG = path.join(here, 'demo-flag.mjs');
 const OUT = process.env.SCENARIO_OUT ?? '/tmp/autopsy/scenarios';
 const RECORDER = 'http://127.0.0.1:4318';
 const SHOP = 'http://localhost:8080/';
+const MAX_LATE_S = 5; // a step later than this means the machine stalled: the run is not valid
 const SETTLE_S = 30; // after traffic is seen, before the clock starts (lets a queue replay finish)
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -114,6 +115,40 @@ export function findCardNumbers(text) {
   return [...grouped, ...quoted];
 }
 
+/**
+ * Pure: stretches where the whole system stopped sending data (a bucket's total under a
+ * quarter of the median), as [firstBucket, lastBucket, seconds]. A recording with such a
+ * gap is not evidence about the system: the machine slept, the load generator stopped, or
+ * the recorder was cut off. On 2026-11-30 a sleeping Mac made three recordings unusable and
+ * one carry a 100 s hole in its "normal" period, and nothing noticed until the numbers were
+ * read by hand.
+ */
+export function findGaps(totals) {
+  if (totals.length === 0) return [];
+  const sorted = [...totals].sort((a, b) => a - b);
+  const median = sorted[Math.floor((sorted.length - 1) / 2)];
+  const gaps = [];
+  totals.forEach((total, i) => {
+    if (total * 4 >= median) return;
+    const last = gaps[gaps.length - 1];
+    if (last && last[1] === i - 1) { last[1] = i; last[2] += 10; } else gaps.push([i, i, 10]);
+  });
+  // The leading sparse stretch is the warm-up the engine skips, and is not a gap.
+  return gaps.filter(([first]) => first > 0).filter(([, , seconds]) => seconds >= 20);
+}
+
+/** Pure: per-bucket total requests from a decoded bundle. */
+export function bucketTotals(bundle) {
+  const start = bundle.window.start;
+  const n = Math.max(0, Math.round((bundle.window.end - start) / 10));
+  const totals = new Array(n).fill(0);
+  for (const e of bundle.series) {
+    const i = Math.round((e.bucket - start) / 10);
+    if (i >= 0 && i < n) totals[i] += e.stats.count;
+  }
+  return totals;
+}
+
 /** Pure: compare the report with the expected block. Returns a list of checks. */
 export function evaluate(expected, stepIds, report, bundleText) {
   const checks = [];
@@ -176,6 +211,7 @@ async function runOne(name, scn) {
   const recorder = startRecorder(outFile, logFile);
   const stepIds = [];
   const applied = [];
+  const lateSteps = [];
   try {
     for (let i = 0; i < 20 && (await portIsFree()); i++) await sleep(500);
     const seen = await waitForTraffic();
@@ -187,6 +223,8 @@ async function runOne(name, scn) {
     for (const [index, step] of scn.steps.entries()) {
       const wait = step.at_s - elapsed();
       if (wait > 0) await sleep(wait * 1000);
+      const late = elapsed() - step.at_s;
+      if (late > MAX_LATE_S) lateSteps.push({ step: index, late_s: Math.round(late) });
       const args = ['set', step.flag, step.variant, '--post', RECORDER];
       if (step.reverts_step !== undefined) args.push('--reverts', stepIds[step.reverts_step]);
       const out = flagCommand(args);
@@ -212,7 +250,14 @@ async function runOne(name, scn) {
   const report = JSON.parse(analysis.stdout).report;
   const bundleText = gunzipSync(readFileSync(outFile)).toString('utf8');
   const checks = evaluate(scn.expected, stepIds, report, bundleText);
+  const gaps = findGaps(bucketTotals(JSON.parse(bundleText)));
+  const invalid = [
+    ...gaps.map(([a, b, s]) => `no traffic for ${s} s (buckets ${a} to ${b})`),
+    ...lateSteps.map((l) => `step ${l.step} ran ${l.late_s} s late`),
+  ];
   const result = {
+    valid: invalid.length === 0,
+    invalid_reasons: invalid,
     scenario: name,
     description: scn.description,
     ran_at: new Date().toISOString(),
@@ -232,12 +277,14 @@ async function runOne(name, scn) {
     total: checks.length,
   };
   writeFileSync(path.join(OUT, `${name}.result.json`), JSON.stringify(result, null, 2));
+  if (invalid.length) log(`INVALID RECORDING, do not score it: ${invalid.join('; ')}`);
   for (const c of checks) log(`${c.ok ? 'PASS' : 'MISS'}  ${c.name}: expected ${JSON.stringify(c.expected)}, got ${JSON.stringify(c.actual)}${c.note ? ` (${c.note})` : ''}`);
-  log(`${name}: ${result.passed}/${result.total} checks passed`);
+  log(`${name}: ${result.passed}/${result.total} checks passed${invalid.length ? ' (INVALID)' : ''}`);
   return result;
 }
 
 function summaryLine(r) {
+  if (r.valid === false) return `| ${r.scenario} | INVALID | ${r.invalid_reasons.join('; ')} |`;
   return `| ${r.scenario} | ${r.passed}/${r.total} | ${r.checks.filter((c) => !c.ok).map((c) => `${c.name}${c.note ? ` (${c.note})` : ''}`).join('; ') || '-'} |`;
 }
 
@@ -258,7 +305,14 @@ function reanalyze(dir, names, all) {
     const analysis = spawnSync(BIN, ['analyze', bundle, '--json'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     if (analysis.status !== 0) { console.log(`ERROR ${name}: ${analysis.stderr}`); continue; }
     const report = JSON.parse(analysis.stdout).report;
-    const checks = evaluate(all[name].expected, stepIds, report, gunzipSync(readFileSync(bundle)).toString('utf8'));
+    const bundleText = gunzipSync(readFileSync(bundle)).toString('utf8');
+    const gaps = findGaps(bucketTotals(JSON.parse(bundleText)));
+    if (gaps.length || before.valid === false) {
+      console.log(`${name}: INVALID recording (${gaps.map(([a, b, s]) => `${s} s gap at buckets ${a}-${b}`).join(', ') || 'marked invalid when recorded'}), not scored`);
+      rows.push(`| ${name} | ${before.passed}/${before.total} | INVALID | ${gaps.map(([, , s]) => `${s} s gap`).join(', ')} |`);
+      continue;
+    }
+    const checks = evaluate(all[name].expected, stepIds, report, bundleText);
     const passed = checks.filter((c) => c.ok).length;
     mkdirSync(OUT, { recursive: true });
     writeFileSync(path.join(OUT, `${name}.reanalysis.json`), JSON.stringify({

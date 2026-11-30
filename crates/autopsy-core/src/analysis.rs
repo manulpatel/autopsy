@@ -2416,6 +2416,7 @@ mod tests {
                 kind: ChangeKind::Deploy,
                 description: id.to_owned(),
                 reverts: None,
+                source: None,
             };
             // c1 is 5 s before step 1 (bucket 10 = +100 s); c2 is 10 s before step 2 (bucket 16 = +160 s).
             let bundle = Bundle::new(
@@ -2516,6 +2517,7 @@ mod tests {
                 kind: ChangeKind::Deploy,
                 description: id.to_owned(),
                 reverts: reverts.map(ChangeId::new),
+                source: None,
             };
             let changes = vec![
                 change("a", 60, None),

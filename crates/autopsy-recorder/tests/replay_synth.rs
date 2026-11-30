@@ -139,8 +139,27 @@ async fn check_scenario(scenario: Scenario) {
     assert_eq!(series_counts(&recorded), series_counts(&original.bundle));
     // 2. Edges are rebuilt exactly too (parents were assigned from the edge stats).
     assert_eq!(edge_counts(&recorded), edge_counts(&original.bundle));
-    // 3. Changes survived with their revert links.
-    assert_eq!(recorded.changes(), original.bundle.changes());
+    // 3. Changes survived with their revert links. The recorder marks a change that was
+    // posted by hand as `manual`, and the generator leaves the source unknown, so the
+    // source is the one field compared separately: every recorded change says "manual".
+    let without_source = |changes: &[autopsy_core::ChangeEvent]| -> Vec<autopsy_core::ChangeEvent> {
+        changes
+            .iter()
+            .cloned()
+            .map(|mut c| {
+                c.source = None;
+                c
+            })
+            .collect()
+    };
+    assert_eq!(
+        without_source(recorded.changes()),
+        without_source(original.bundle.changes())
+    );
+    assert!(recorded
+        .changes()
+        .iter()
+        .all(|c| c.source == Some(autopsy_core::ChangeSource::Manual)));
     assert_eq!(recorded.window(), original.bundle.window());
 
     // 4. The analysis of the recording says exactly what the analysis of the
