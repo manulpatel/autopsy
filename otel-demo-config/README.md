@@ -19,6 +19,7 @@ and their spans were refused (seen on the first real run, 2026-11-29).
 Files here:
 - `otelcol-config-extras.yml`: the extra exporter, in its own pipeline. The demo's collector loads this layer last.
 - `compose.autopsy.yaml`: gives `product-catalog` enough memory, so the demo is healthy before any fault.
+- `flag-services.json`: which services each failure flag affects (used by `scripts/demo-flag.mjs --post` and, later, the flag watcher).
 
 ## Run it (macOS, Docker Desktop)
 
@@ -60,6 +61,63 @@ with a line `/opentelemetry-demo/` in `.git/info/exclude` (local only) or in `.g
    ```
    Jaeger should still show traces at <http://localhost:8080/jaeger/ui/>.
 6. Stop: Ctrl-C in terminal 1 writes `/tmp/autopsy/demo.autopsy`. Then `make stop` in the demo folder.
+
+Start the recorder BEFORE the demo (step 3 before step 4), or keep both running.
+If the recorder is down while the collector runs, the collector queues spans and
+sends the old ones first when the recorder returns. Those land in old buckets and
+make the start of the recording thin (spec 09).
+
+## Look at the shop (all on port 8080 of your Mac)
+
+| What | URL |
+|---|---|
+| The web shop (Astronomy Shop) | <http://localhost:8080/> |
+| Load generator (fake users; change their number here) | <http://localhost:8080/loadgen/> |
+| Failure flags (switch faults on and off) | <http://localhost:8080/feature> |
+| Traces | <http://localhost:8080/jaeger/ui/> |
+| Dashboards | <http://localhost:8080/grafana/> |
+| Autopsy recorder counters | <http://localhost:4318/status> |
+
+Open the shop and click around: every click is a trace. The load generator keeps
+users busy even when you do nothing. The demo starts with 5 simulated users
+(`LOCUST_USERS` in the demo's `.env`); `payment` and `checkout` get only about 0.7
+requests a minute at that load, too few to judge . Raise the users in
+the load generator page, or set `LOCUST_USERS=50` in `opentelemetry-demo/.env.override`
+and recreate the `load-generator` container. To verify: how many users the Docker VM carries.
+
+## Trigger a failure, and record it
+
+The demo's failures are feature flags in `opentelemetry-demo/src/flagd/demo.flagd.json`.
+You can flip them in the browser at `/feature`, or from a terminal with our script.
+Both edit the same file, and the flag service reloads it.
+
+```bash
+node scripts/demo-flag.mjs list                                   # all flags, * = switched on
+node scripts/demo-flag.mjs set paymentFailure 50% --post http://127.0.0.1:4318
+node scripts/demo-flag.mjs set paymentFailure off --post http://127.0.0.1:4318 --reverts chg-1
+node scripts/demo-flag.mjs reset                                  # everything off (not recorded)
+```
+`--post` tells the recorder what changed and when (`POST /changes`), with the
+services from `flag-services.json`. `--reverts chg-1` says the new change undoes
+the earlier one, which gives the analysis its "undone, and the service recovered"
+evidence. Until the recorder reads the flag file itself (spec 08), flips made in
+the browser are NOT recorded: use the script, or send the `curl` from `docs/RECEIVER.md`.
+
+A recording session, in order:
+1. Start the recorder, then the demo. Wait about 5 minutes of live traffic with no fault (the baseline).
+2. Switch the fault on with `--post`. Note the printed Unix time.
+3. Wait 3 to 5 minutes.
+4. Switch it off with `--post --reverts <id of step 2>`. Wait 3 minutes to show recovery.
+5. Ctrl-C the recorder, then `autopsy-recorder analyze /tmp/autopsy/demo.autopsy`.
+
+Complex runs, each is one session (answers are written before each run):
+- **Two faults at once**, in different services: `paymentFailure` 50% and `adFailure` on, 2 minutes apart.
+- **A fault in stages**: `paymentFailure` 25%, then 75%, then 100%, 2 minutes each.
+- **A slow fault**: `intlShippingSlowdown` 5sec (only some requests slow down), `imageSlowLoad` 5sec.
+- **A cascade**: `paymentUnreachable` (checkout fails because it cannot reach payment).
+- **A flapping fault**: `paymentFailure` on, off, on, off.
+- **A decoy**: a harmless change on another service (for example `adManualGc`) a few seconds before a real fault.
+- **A silent fault**: `kafkaConsumerDead` (no errors, a consumer goes quiet). Expected to be missed until traffic-drop detection (spec 09, D3b) is built.
 
 ## Check the config without starting the demo
 
