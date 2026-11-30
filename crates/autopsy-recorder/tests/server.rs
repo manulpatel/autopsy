@@ -707,3 +707,181 @@ async fn a_full_queue_gives_503_to_a_snapshot_and_a_second_snapshot_at_once_give
     assert_eq!(full.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(full.headers()[header::RETRY_AFTER], "1");
 }
+
+// ----- the flag watcher (spec 08, FLAG) -----
+
+use autopsy_recorder::flags::{parse_flag_file, FlagWatcher};
+use autopsy_recorder::server::{read_flag_file, run_flag_watcher, WatchConfig};
+
+fn flag_text(variant: &str) -> String {
+    format!(
+        r#"{{"flags":{{"paymentFailure":{{"state":"ENABLED","defaultVariant":"{variant}","variants":{{"off":0,"50%":0.5}}}}}}}}"#
+    )
+}
+
+fn fast() -> WatchConfig {
+    WatchConfig {
+        period: std::time::Duration::from_millis(20),
+        send_timeout: std::time::Duration::from_millis(150),
+    }
+}
+
+fn watcher_for(text: &str) -> FlagWatcher {
+    let mut map = std::collections::BTreeMap::new();
+    map.insert("paymentFailure".to_owned(), vec!["payment".to_owned()]);
+    FlagWatcher::new(parse_flag_file(text.as_bytes()).expect("valid"), map)
+}
+
+async fn pause(ms: u64) {
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
+#[tokio::test]
+async fn the_watcher_records_a_flip_and_its_undo_with_the_revert_link_and_its_source() {
+    let dir = TempDir::new("watch1");
+    let path = dir.0.join("flags.json");
+    std::fs::write(&path, flag_text("off")).expect("write");
+    let (state, _task) = spawn_recorder(Limits::default(), clock()).expect("valid");
+    let handle = tokio::spawn(run_flag_watcher(
+        state.clone(),
+        watcher_for(&flag_text("off")),
+        path.clone(),
+        fast(),
+    ));
+    pause(80).await;
+    // Nothing changed yet: the first reading is only the starting point.
+    assert_eq!(state.counters().flag_changes_sent, 0);
+    std::fs::write(&path, flag_text("50%")).expect("write");
+    pause(120).await;
+    std::fs::write(&path, flag_text("off")).expect("write");
+    pause(120).await;
+    handle.abort();
+    assert_eq!(state.counters().flag_changes_sent, 2);
+    // Data for the final bundle (two buckets), then finish and read the changes back.
+    send_spans(
+        &router(state.clone()),
+        spans_at("payment", &[1_700_000_050, 1_700_000_064, 1_700_000_072], 1),
+    )
+    .await;
+    pause(100).await;
+    let bundle = state.finish().await.expect("bundle");
+    let changes = bundle.changes();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0].description, "paymentFailure: off -> 50%");
+    assert_eq!(
+        changes[0].source,
+        Some(autopsy_core::ChangeSource::FlagWatcher)
+    );
+    assert_eq!(changes[1].reverts.as_ref(), Some(&changes[0].id));
+}
+
+#[tokio::test]
+async fn a_half_written_or_missing_file_is_skipped_counted_and_survived() {
+    let dir = TempDir::new("watch2");
+    let path = dir.0.join("flags.json");
+    std::fs::write(&path, flag_text("off")).expect("write");
+    let (state, _task) = spawn_recorder(Limits::default(), clock()).expect("valid");
+    let handle = tokio::spawn(run_flag_watcher(
+        state.clone(),
+        watcher_for(&flag_text("off")),
+        path.clone(),
+        fast(),
+    ));
+    pause(60).await;
+    std::fs::write(&path, r#"{"flags":{"paymentFailure":{"state":"ENA"#).expect("write");
+    pause(80).await;
+    std::fs::remove_file(&path).expect("remove");
+    pause(80).await;
+    // The file comes back unchanged: no change is recorded for the outage.
+    std::fs::write(&path, flag_text("off")).expect("write");
+    pause(80).await;
+    handle.abort();
+    let counters = state.counters();
+    assert!(counters.flag_read_errors >= 2, "{counters:?}");
+    assert_eq!(counters.flag_changes_sent, 0);
+}
+
+/// FLAG-8: no room in the queue means the edit is tried again, never lost, and once
+/// it is in, never recorded twice.
+#[tokio::test]
+async fn a_change_that_finds_no_room_is_retried_and_recorded_exactly_once() {
+    let dir = TempDir::new("watch3");
+    let path = dir.0.join("flags.json");
+    std::fs::write(&path, flag_text("off")).expect("write");
+    let limits = Limits {
+        queue_capacity: 1,
+        ..Limits::default()
+    };
+    // No consumer yet: fill the only slot, so the watcher's change has to wait.
+    let (state, mut rx, aggregator, snapshot_tx) = new_state(limits, clock()).expect("valid");
+    let app = router(state.clone());
+    send_spans(&app, good_body()).await;
+    let handle = tokio::spawn(run_flag_watcher(
+        state.clone(),
+        watcher_for(&flag_text("off")),
+        path.clone(),
+        fast(),
+    ));
+    pause(60).await;
+    std::fs::write(&path, flag_text("50%")).expect("write");
+    // Several ticks pass with a full queue. Nothing is lost and nothing is sent yet.
+    pause(500).await;
+    assert_eq!(state.counters().flag_changes_sent, 0);
+    // Now start the consumer: it drains the queue, and the watcher's retry gets in.
+    let consumer = tokio::spawn(autopsy_recorder::server::run_aggregator(
+        std::mem::replace(&mut rx, tokio::sync::mpsc::channel(1).1),
+        aggregator,
+        snapshot_tx,
+    ));
+    pause(600).await;
+    handle.abort();
+    // Exactly one change, however many ticks retried it.
+    assert_eq!(state.counters().flag_changes_sent, 1);
+    send_spans(
+        &app,
+        spans_at("payment", &[1_700_000_050, 1_700_000_064, 1_700_000_072], 1),
+    )
+    .await;
+    pause(100).await;
+    let bundle = state.finish().await.expect("bundle");
+    assert_eq!(bundle.changes().len(), 1);
+    let _ = consumer.await;
+}
+
+/// A reader that hands out zeros for ever and counts how many it gave. If the bound is
+/// missing, reading it would never finish (and fill memory); the test would hang.
+struct Endless(std::rc::Rc<std::cell::Cell<usize>>);
+
+impl std::io::Read for Endless {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // Never hand out more than a safety margin, so a missing bound FAILS the
+        // assertion below instead of hanging or exhausting memory.
+        if self.0.get() > 1_000_000 {
+            return Err(std::io::Error::other("the reader was drained past 1 MB"));
+        }
+        buf.fill(0);
+        self.0.set(self.0.get() + buf.len());
+        Ok(buf.len())
+    }
+}
+
+#[test]
+fn reading_stops_one_byte_past_the_cap_however_much_more_is_available() {
+    let given = std::rc::Rc::new(std::cell::Cell::new(0));
+    let bytes =
+        autopsy_recorder::server::read_bounded(Endless(given.clone()), 1_000).expect("bounded");
+    // cap + 1: enough to know the input is too big, and not one byte more is kept.
+    assert_eq!(bytes.len(), 1_001);
+    // The reader was asked for a small multiple of the cap, not "everything".
+    assert!(given.get() < 100_000, "{} bytes were pulled", given.get());
+}
+
+#[test]
+fn a_flag_file_over_the_cap_is_refused() {
+    let dir = TempDir::new("watch4");
+    let path = dir.0.join("flags.json");
+    let file = std::fs::File::create(&path).expect("create");
+    file.set_len(2 * 1024 * 1024).expect("sparse"); // 2 MiB of zeros, over the 1 MiB cap
+    let result = read_flag_file(&path);
+    assert!(result.err().is_some_and(|e| e.contains("larger than")));
+}

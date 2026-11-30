@@ -18,13 +18,16 @@ use autopsy_core::WordingStatus;
 use autopsy_core::{analyze, check_postmortem, decode, parse_postmortem, ChangeId};
 use autopsy_recorder::config::{Config, Limits, DEFAULT_LISTEN};
 use autopsy_recorder::export::write_bundle;
-use autopsy_recorder::server::{router, spawn_recorder, system_clock};
+use autopsy_recorder::flags::{parse_service_map, FlagWatcher};
+use autopsy_recorder::server::{
+    read_flag_file, router, run_flag_watcher, spawn_recorder, system_clock, WatchConfig,
+};
 
 /// Most snapshot files one run may write (spec 08, SNAP-5). A webhook that fires in a
 /// loop must not fill the disk: each file is small, but the count is bounded.
 const MAX_SNAPSHOTS: usize = 50;
 
-const USAGE: &str = "usage:\n  autopsy-recorder record [--listen ADDR] [--out FILE] [--queue N] [--retain-buckets N]\n  autopsy-recorder analyze FILE.autopsy [--postmortem FILE.json] [--exclude ID[,ID...]] [--json]";
+const USAGE: &str = "usage:\n  autopsy-recorder record [--listen ADDR] [--out FILE] [--queue N] [--retain-buckets N] [--flags FILE [--flag-services FILE]]\n  autopsy-recorder analyze FILE.autopsy [--postmortem FILE.json] [--exclude ID[,ID...]] [--json]";
 
 struct Options {
     bundle_path: String,
@@ -51,11 +54,15 @@ fn parse_record(mut args: impl Iterator<Item = String>) -> Result<Config, String
     let mut listen = DEFAULT_LISTEN.to_owned();
     let mut out = "incident.autopsy".to_owned();
     let mut limits = Limits::default();
+    let mut flags = None;
+    let mut flag_services = None;
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| args.next().ok_or(format!("{flag} needs a value"));
         match arg.as_str() {
             "--listen" => listen = value("--listen")?,
             "--out" => out = value("--out")?,
+            "--flags" => flags = Some(PathBuf::from(value("--flags")?)),
+            "--flag-services" => flag_services = Some(PathBuf::from(value("--flag-services")?)),
             "--queue" => {
                 limits.queue_capacity = value("--queue")?
                     .parse()
@@ -73,10 +80,17 @@ fn parse_record(mut args: impl Iterator<Item = String>) -> Result<Config, String
         .parse()
         .map_err(|_| format!("--listen needs an address like 127.0.0.1:4318, got {listen}"))?;
     limits.validate().map_err(|e| e.to_string())?;
+    if flag_services.is_some() && flags.is_none() {
+        return Err(format!(
+            "--flag-services only makes sense with --flags\n{USAGE}"
+        ));
+    }
     Ok(Config {
         listen,
         out: PathBuf::from(out),
         limits,
+        flags,
+        flag_services,
     })
 }
 
@@ -194,6 +208,37 @@ async fn run_record(config: Config) -> Result<()> {
     }
     let (state, aggregator_task) = spawn_recorder(config.limits.clone(), system_clock())?;
     let state = state.with_snapshots(&config.out, MAX_SNAPSHOTS);
+    // The flag watcher starts from the file as it is NOW. If the file cannot be read
+    // at start, refuse to start: a watcher that silently watches nothing is worse than none.
+    let watcher_task = match &config.flags {
+        None => None,
+        Some(path) => {
+            let initial = read_flag_file(path).map_err(|e| anyhow::anyhow!("--flags: {e}"))?;
+            let map = match &config.flag_services {
+                Some(map_path) => {
+                    let bytes = std::fs::read(map_path).with_context(|| {
+                        format!("--flag-services: could not read {}", map_path.display())
+                    })?;
+                    parse_service_map(&bytes).map_err(|e| {
+                        anyhow::anyhow!("--flag-services: {}: {e}", map_path.display())
+                    })?
+                }
+                None => std::collections::BTreeMap::new(),
+            };
+            eprintln!(
+                "watching {} for flag changes ({} flags, {} with a service map entry)",
+                path.display(),
+                initial.len(),
+                map.len()
+            );
+            Some(tokio::spawn(run_flag_watcher(
+                state.clone(),
+                FlagWatcher::new(initial, map),
+                path.clone(),
+                WatchConfig::default(),
+            )))
+        }
+    };
     let listener = tokio::net::TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("could not listen on {}", config.listen))?;
@@ -212,6 +257,10 @@ async fn run_record(config: Config) -> Result<()> {
         .with_graceful_shutdown(first_ctrl_c())
         .await
         .context("the HTTP server failed")?;
+    // Stop the watcher first, so it cannot queue a change behind `Finish`.
+    if let Some(task) = &watcher_task {
+        task.abort();
+    }
     // Handlers are done. `finish` goes through the same FIFO channel, so it
     // is processed after every batch that was already queued.
     let bundle = state.finish().await?;

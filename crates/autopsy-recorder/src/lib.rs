@@ -10,11 +10,12 @@
 //!                                                                     export (file)
 //! ```
 //!
-//! `otlp`, `aggregate` and `config` are pure (no sockets, no files, no clock),
+//! `otlp`, `aggregate`, `flags` and `config` are pure (no sockets, no files, no clock),
 //! so they can be tested without a network. `server` is the async glue and
 //! `export` is the only code that writes files.
 pub mod aggregate;
 pub mod config;
 pub mod export;
+pub mod flags;
 pub mod otlp;
 pub mod server;

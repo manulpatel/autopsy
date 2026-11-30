@@ -135,6 +135,10 @@ pub struct Config {
     pub listen: SocketAddr,
     pub out: PathBuf,
     pub limits: Limits,
+    /// A flag file (flagd's format) to watch for changes (spec 08, FLAG).
+    pub flags: Option<PathBuf>,
+    /// Optional map of flag key to service names, for flags that do not name them.
+    pub flag_services: Option<PathBuf>,
 }
 
 #[cfg(test)]

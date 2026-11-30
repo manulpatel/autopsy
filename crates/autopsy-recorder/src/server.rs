@@ -32,6 +32,9 @@ use tokio::task::JoinHandle;
 use crate::aggregate::{Aggregator, ChangeDraft, ChangeError, Observation, Snapshot};
 use crate::config::{ConfigError, Limits};
 use crate::export::{write_bundle, ExportError};
+use crate::flags::{
+    parse_flag_file, FlagFileError, FlagSet, FlagWatcher, Planned, MAX_FLAG_FILE_BYTES,
+};
 use crate::otlp::{decode_request, to_observations, ConvertCounts};
 
 const PROTOBUF: &str = "application/x-protobuf";
@@ -92,6 +95,10 @@ pub struct HandlerCounters {
     rejected_too_large: AtomicU64,
     failed_internal: AtomicU64,
     snapshots_written: AtomicU64,
+    flag_reads: AtomicU64,
+    flag_read_errors: AtomicU64,
+    flag_changes_sent: AtomicU64,
+    flag_changes_no_service: AtomicU64,
 }
 
 /// A plain copy of `HandlerCounters`, for `/status` and tests.
@@ -105,6 +112,10 @@ pub struct HandlerSnapshot {
     pub rejected_too_large: u64,
     pub failed_internal: u64,
     pub snapshots_written: u64,
+    pub flag_reads: u64,
+    pub flag_read_errors: u64,
+    pub flag_changes_sent: u64,
+    pub flag_changes_no_service: u64,
 }
 
 impl HandlerCounters {
@@ -119,6 +130,10 @@ impl HandlerCounters {
             rejected_too_large: read(&self.rejected_too_large),
             failed_internal: read(&self.failed_internal),
             snapshots_written: read(&self.snapshots_written),
+            flag_reads: read(&self.flag_reads),
+            flag_read_errors: read(&self.flag_read_errors),
+            flag_changes_sent: read(&self.flag_changes_sent),
+            flag_changes_no_service: read(&self.flag_changes_no_service),
         }
     }
 }
@@ -526,6 +541,135 @@ async fn handle_change(
         ))),
         Ok(Ok(Err(error @ (ChangeError::Invalid(_) | ChangeError::Reserved)))) => {
             Err(Reject::BadRequest(error.to_string()))
+        }
+    }
+}
+
+// ----- the flag watcher (spec 08, FLAG) -----
+
+/// How the watcher behaves. The defaults are the spec's; tests use shorter times.
+#[derive(Debug, Clone, Copy)]
+pub struct WatchConfig {
+    /// How often the file is read.
+    pub period: Duration,
+    /// How long one change may wait for room in the queue before it is tried again
+    /// on the next tick. (Rule 3 of `tech.md` is about HTTP handlers, which must answer
+    /// at once. The watcher is one background task nobody waits on, so waiting a little
+    /// for room is right, and the queue is still bounded.)
+    pub send_timeout: Duration,
+}
+
+impl Default for WatchConfig {
+    fn default() -> Self {
+        Self {
+            period: Duration::from_secs(1),
+            send_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Read at most `cap + 1` bytes from `reader`. `take(cap + 1)` stops the read one byte
+/// past the limit, so an enormous or endless input cannot fill memory: we notice we
+/// passed the limit and refuse, without having read the rest.
+pub fn read_bounded(reader: impl Read, cap: usize) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(u64::try_from(cap).unwrap_or(u64::MAX).saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Read a flag file, never more than the cap.
+pub fn read_flag_file(path: &std::path::Path) -> Result<FlagSet, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes =
+        read_bounded(file, MAX_FLAG_FILE_BYTES).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_flag_file(&bytes).map_err(|e: FlagFileError| format!("{}: {e}", path.display()))
+}
+
+/// Re-read `path` every `config.period` and send each flag edit to the aggregator as a
+/// change. Returns when the recorder is stopping.
+///
+/// Three rules keep it honest (spec 08, FLAG-8):
+///  - an edit is sent through the same bounded queue as everything else;
+///  - if the queue has no room for `send_timeout`, the edit is NOT marked as done, so the
+///    next tick finds the same difference and tries again (never lost);
+///  - once the edit is in the queue, the task waits for the answer and never sends it
+///    again (never recorded twice). A timeout after queueing cannot mean "not done".
+pub async fn run_flag_watcher(
+    state: AppState,
+    mut watcher: FlagWatcher,
+    path: PathBuf,
+    config: WatchConfig,
+) {
+    let mut ticker = tokio::time::interval(config.period);
+    // If a tick is late (a slow disk, a stalled machine) skip the missed ones rather
+    // than firing them all at once.
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        let read_path = path.clone();
+        // Reading a file is blocking work: keep it off the async worker threads.
+        let reading = tokio::task::spawn_blocking(move || read_flag_file(&read_path)).await;
+        let next = match reading {
+            Ok(Ok(set)) => {
+                bump(&state.counters.flag_reads);
+                set
+            }
+            // A half-written file, a vanished file: skip this tick and change nothing.
+            Ok(Err(_)) | Err(_) => {
+                bump(&state.counters.flag_read_errors);
+                continue;
+            }
+        };
+        for planned in watcher.plan(&next, (state.clock)()) {
+            match planned {
+                Planned::NoServices { edit, first_time } => {
+                    bump(&state.counters.flag_changes_no_service);
+                    if first_time {
+                        eprintln!(
+                            "warning: flag \"{}\" changed but no service is known for it, so no change is recorded \
+                             (add it to the service map, or set metadata.services on the flag)",
+                            edit.key
+                        );
+                    }
+                    watcher.settled(&edit, None);
+                }
+                Planned::Send { edit, draft } => {
+                    let (reply, answer) = oneshot::channel();
+                    let message = Msg::Change {
+                        received_at_secs: (state.clock)(),
+                        draft,
+                        reply,
+                    };
+                    match state.tx.send_timeout(message, config.send_timeout).await {
+                        Ok(()) => {}
+                        // No room in time: leave the edit unsettled; the next tick tries again.
+                        Err(mpsc::error::SendTimeoutError::Timeout(_)) => continue,
+                        Err(mpsc::error::SendTimeoutError::Closed(_)) => return,
+                    }
+                    match answer.await {
+                        Ok(Ok(event)) => {
+                            bump(&state.counters.flag_changes_sent);
+                            watcher.settled(
+                                &edit,
+                                Some((event.id, event.at_unix_secs, event.reverts)),
+                            );
+                        }
+                        // The aggregator refused it for a reason a retry cannot fix
+                        // (cap reached, a rule). Say so, and move on.
+                        Ok(Err(error)) => {
+                            eprintln!(
+                                "warning: the change for flag \"{}\" was refused: {error}",
+                                edit.key
+                            );
+                            watcher.settled(&edit, None);
+                        }
+                        // The aggregator is gone.
+                        Err(_) => return,
+                    }
+                }
+            }
         }
     }
 }
