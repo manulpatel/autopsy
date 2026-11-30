@@ -27,7 +27,7 @@ use autopsy_recorder::server::{
 /// loop must not fill the disk: each file is small, but the count is bounded.
 const MAX_SNAPSHOTS: usize = 50;
 
-const USAGE: &str = "usage:\n  autopsy-recorder mcp --bundle FILE.autopsy      (an AI agent talks to it over stdin/stdout)\n  autopsy-recorder record [--listen ADDR] [--out FILE] [--queue N] [--retain-buckets N] [--flags FILE [--flag-services FILE]]\n  autopsy-recorder analyze FILE.autopsy [--postmortem FILE.json] [--exclude ID[,ID...]] [--json]";
+const USAGE: &str = "usage:\n  autopsy-recorder mcp --bundle FILE.autopsy      (an AI agent talks to it over stdin/stdout)\n  autopsy-recorder attach FILE.autopsy POSTMORTEM.json [--out FILE]   (store a postmortem inside the bundle)\n  autopsy-recorder record [--listen ADDR] [--out FILE] [--queue N] [--retain-buckets N] [--flags FILE [--flag-services FILE]]\n  autopsy-recorder analyze FILE.autopsy [--postmortem FILE.json] [--exclude ID[,ID...]] [--json]";
 
 struct Options {
     bundle_path: String,
@@ -43,6 +43,12 @@ enum Command {
     Mcp {
         bundle_path: String,
     },
+    /// Store a postmortem inside a bundle (spec 08, R7).
+    Attach {
+        bundle_path: String,
+        postmortem_path: String,
+        out: Option<String>,
+    },
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
@@ -50,6 +56,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Command, String>
         Some("analyze") => parse_analyze(args).map(Command::Analyze),
         Some("record") => parse_record(args).map(Command::Record),
         Some("mcp") => parse_mcp(args),
+        Some("attach") => parse_attach(args),
         Some("--help" | "-h") | None => Err(USAGE.to_owned()),
         Some(other) => Err(format!("unknown command: {other}\n{USAGE}")),
     }
@@ -113,6 +120,25 @@ fn parse_mcp(mut args: impl Iterator<Item = String>) -> Result<Command, String> 
     })
 }
 
+fn parse_attach(mut args: impl Iterator<Item = String>) -> Result<Command, String> {
+    let mut files = Vec::new();
+    let mut out = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--out" => out = Some(args.next().ok_or("--out needs a file")?),
+            flag if flag.starts_with("--") => return Err(format!("unknown flag: {flag}\n{USAGE}")),
+            path => files.push(path.to_owned()),
+        }
+    }
+    let [bundle_path, postmortem_path] = <[String; 2]>::try_from(files)
+        .map_err(|_| format!("attach needs exactly two files\n{USAGE}"))?;
+    Ok(Command::Attach {
+        bundle_path,
+        postmortem_path,
+        out,
+    })
+}
+
 fn parse_analyze(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut bundle_path = None;
     let mut postmortem_path = None;
@@ -152,6 +178,11 @@ async fn main() -> Result<()> {
         Ok(Command::Analyze(options)) => run_analyze(&options),
         Ok(Command::Record(config)) => run_record(config).await,
         Ok(Command::Mcp { bundle_path }) => run_mcp(&bundle_path).await,
+        Ok(Command::Attach {
+            bundle_path,
+            postmortem_path,
+            out,
+        }) => run_attach(&bundle_path, &postmortem_path, out.as_deref()),
         Err(message) => bail!("{message}"),
     }
 }
@@ -164,7 +195,10 @@ fn run_analyze(options: &Options) -> Result<()> {
             let postmortem = parse_postmortem(&std::fs::read(path)?)?;
             Some(check_postmortem(&report, &postmortem))
         }
-        None => None,
+        // No file given: check the one stored inside the bundle, if there is one.
+        None => bundle
+            .postmortem()
+            .map(|postmortem| check_postmortem(&report, postmortem)),
     };
     if options.json {
         let out = serde_json::json!({ "report": report, "claims": results });
@@ -175,6 +209,27 @@ fn run_analyze(options: &Options) -> Result<()> {
             print_claims(results);
         }
     }
+    Ok(())
+}
+
+/// Put a postmortem inside a bundle. The postmortem is validated with the same rules as a
+/// postmortem file. The file is written to a temporary name and renamed, so a failure
+/// cannot leave a half-written bundle behind.
+fn run_attach(bundle_path: &str, postmortem_path: &str, out: Option<&str>) -> Result<()> {
+    let bundle = decode(
+        &std::fs::read(bundle_path).with_context(|| format!("could not read {bundle_path}"))?,
+    )?;
+    let postmortem = parse_postmortem(
+        &std::fs::read(postmortem_path)
+            .with_context(|| format!("could not read {postmortem_path}"))?,
+    )?;
+    let claims = postmortem.claims.len();
+    let bytes = bundle.with_postmortem(postmortem)?.encode()?;
+    let target = out.unwrap_or(bundle_path);
+    let temp = format!("{target}.tmp");
+    std::fs::write(&temp, bytes).with_context(|| format!("could not write {temp}"))?;
+    std::fs::rename(&temp, target).with_context(|| format!("could not replace {target}"))?;
+    eprintln!("attached {claims} claims to {target}");
     Ok(())
 }
 
@@ -512,6 +567,30 @@ mod tests {
         assert!(parse_args(args(&["analyze", "a", "b"])).is_err()); // two files
         assert!(parse_args(args(&["analyze", "a", "--bogus"])).is_err());
         assert!(parse_args(args(&["analyze", "a", "--postmortem"])).is_err());
+    }
+
+    #[test]
+    fn parses_an_attach_command_line() {
+        let Ok(Command::Attach {
+            bundle_path,
+            postmortem_path,
+            out,
+        }) = parse_args(args(&[
+            "attach",
+            "a.autopsy",
+            "pm.json",
+            "--out",
+            "b.autopsy",
+        ]))
+        else {
+            panic!("expected an attach command");
+        };
+        assert_eq!(bundle_path, "a.autopsy");
+        assert_eq!(postmortem_path, "pm.json");
+        assert_eq!(out.as_deref(), Some("b.autopsy"));
+        assert!(parse_args(args(&["attach", "a"])).is_err());
+        assert!(parse_args(args(&["attach", "a", "b", "c"])).is_err());
+        assert!(parse_args(args(&["attach", "a", "b", "--bogus"])).is_err());
     }
 
     #[test]

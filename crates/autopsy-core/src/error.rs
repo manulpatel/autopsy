@@ -95,6 +95,10 @@ pub enum BundleError {
     #[error("invalid bundle: {0}")]
     Invalid(#[from] ValidationError),
 
+    /// The attached postmortem breaks the rules `parse_postmortem` enforces.
+    #[error("invalid postmortem in bundle: {0}")]
+    BadPostmortem(#[source] crate::claims::PostmortemError),
+
     /// Writing the compressed bytes failed.
     #[error("could not write the file: {0}")]
     Encode(#[source] std::io::Error),

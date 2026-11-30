@@ -127,7 +127,15 @@ export interface BundleStats {
   errors: number;
 }
 
+/** AI-written claims stored inside a bundle. Not evidence: the engine checks them. */
+export interface StoredPostmortem {
+  title: string;
+  claims: unknown[];
+}
+
 export interface BundleJson {
+  /** Present only when a postmortem was attached (`autopsy-recorder attach`). */
+  postmortem?: StoredPostmortem;
   version: number;
   window: { start: number; end: number };
   series: { service: string; bucket: number; stats: BundleStats }[];

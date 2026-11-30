@@ -54,6 +54,12 @@ export function App() {
       const b = inspect(bytes);
       const r = analyze(bytes, []);
       setBundle(b);
+      // A postmortem stored inside the bundle opens by itself. A postmortem file the
+      // visitor dropped alongside it wins (we only fill an empty box).
+      if (b.postmortem) {
+        const stored = JSON.stringify(b.postmortem, null, 2);
+        setPmText((cur) => (cur.trim() === '' ? stored : cur));
+      }
       setReport(r);
       setExcluded([]);
       setError(null);

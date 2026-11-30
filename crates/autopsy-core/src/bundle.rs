@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::change::{ChangeEvent, ChangeId, TraceId};
+use crate::claims::{parse_postmortem, Postmortem, PostmortemError};
 use crate::error::{BundleError, ValidationError};
 use crate::ids::{EdgeKey, ServiceId};
 use crate::red::RedStats;
@@ -110,6 +111,10 @@ pub struct Bundle {
     edges: Vec<EdgeEntry>,
     changes: Vec<ChangeEvent>,
     exemplars: Vec<ExemplarEntry>,
+    /// Optional AI-written claims. Not evidence: only checked against it. Absent means
+    /// the key is not written, so old bundles stay byte-identical.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    postmortem: Option<Postmortem>,
 }
 
 impl Bundle {
@@ -180,6 +185,7 @@ impl Bundle {
         check_changes(&mut changes)?;
 
         Ok(Self {
+            postmortem: None,
             version: BUNDLE_FORMAT_VERSION,
             window,
             series,
@@ -191,6 +197,28 @@ impl Bundle {
 
     pub fn version(&self) -> u32 {
         self.version
+    }
+
+    /// The attached postmortem, if any.
+    pub fn postmortem(&self) -> Option<&Postmortem> {
+        self.postmortem.as_ref()
+    }
+
+    /// The same bundle with a postmortem attached (replacing any earlier one). The
+    /// postmortem is validated by the same rules `parse_postmortem` applies to a file, so
+    /// a bundle can never hold one the checker would refuse. The evidence is untouched.
+    pub fn with_postmortem(mut self, postmortem: Postmortem) -> Result<Self, PostmortemError> {
+        // Round-trip through the parser: it enforces the size, claim-count and tolerance limits.
+        let bytes =
+            serde_json::to_vec(&postmortem).map_err(|e| PostmortemError::Json(e.to_string()))?;
+        self.postmortem = Some(parse_postmortem(&bytes)?);
+        Ok(self)
+    }
+
+    /// The same bundle without a postmortem.
+    pub fn without_postmortem(mut self) -> Self {
+        self.postmortem = None;
+        self
     }
 
     pub fn window(&self) -> Window {

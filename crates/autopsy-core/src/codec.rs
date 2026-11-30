@@ -17,6 +17,7 @@ use serde::Deserialize;
 
 use crate::bundle::{Bundle, EdgeEntry, ExemplarEntry, SeriesEntry, Window, BUNDLE_FORMAT_VERSION};
 use crate::change::ChangeEvent;
+use crate::claims::parse_postmortem;
 use crate::error::BundleError;
 
 /// Most bytes we will ever inflate from one file: 64 MiB.
@@ -38,6 +39,9 @@ struct RawBundle {
     edges: Vec<EdgeEntry>,
     changes: Vec<ChangeEvent>,
     exemplars: Vec<ExemplarEntry>,
+    /// Optional: bundles written before it existed have none.
+    #[serde(default)]
+    postmortem: Option<serde_json::Value>,
 }
 
 /// Bundle -> compact JSON -> gzip.
@@ -81,7 +85,18 @@ pub fn decode_with_limit(bytes: &[u8], limit: usize) -> Result<Bundle, BundleErr
         raw.changes,
         raw.exemplars,
     )?;
-    Ok(bundle)
+    // The postmortem goes through the SAME checks as a postmortem file: a bundle cannot be
+    // used to smuggle in claims, sizes or tolerances the checker would refuse.
+    match raw.postmortem {
+        None | Some(serde_json::Value::Null) => Ok(bundle),
+        Some(value) => {
+            let bytes = serde_json::to_vec(&value)?;
+            let postmortem = parse_postmortem(&bytes).map_err(BundleError::BadPostmortem)?;
+            bundle
+                .with_postmortem(postmortem)
+                .map_err(BundleError::BadPostmortem)
+        }
+    }
 }
 
 /// Pretty-printed JSON for humans (not compressed).
@@ -161,6 +176,45 @@ mod tests {
             let json_after = serde_json::to_vec(&bundle).expect("serializes");
             assert_eq!(json_after, json_before);
         }
+    }
+
+    fn small_postmortem() -> crate::claims::Postmortem {
+        let text = r#"{"title":"t","claims":[{"text":"payment is the root cause",
+            "check":{"type":"root_cause","service":"payment"}}]}"#;
+        parse_postmortem(text.as_bytes()).expect("valid")
+    }
+
+    #[test]
+    fn a_bundle_without_a_postmortem_has_no_postmortem_key() {
+        let json = sample_json();
+        assert!(json.get("postmortem").is_none());
+        assert!(sample_bundle().postmortem().is_none());
+    }
+
+    #[test]
+    fn a_postmortem_survives_encode_then_decode() {
+        let b = sample_bundle()
+            .with_postmortem(small_postmortem())
+            .expect("valid");
+        let back = decode(&b.encode().expect("encodes")).expect("decodes");
+        assert_eq!(back.postmortem(), Some(&small_postmortem()));
+        assert_eq!(back, b);
+    }
+
+    #[test]
+    fn a_hostile_postmortem_inside_a_file_is_refused() {
+        let mut json = sample_json();
+        json["postmortem"] = serde_json::json!({
+            "title": "t",
+            "claims": [{"text": "x", "check": {"type": "error_rate", "service": "a",
+                "phase": "after", "per_mille": 10, "tolerance_per_mille": 900}}]
+        });
+        let r = decode_json(&json);
+        assert!(matches!(r, Err(BundleError::BadPostmortem(_))));
+
+        json["postmortem"] = serde_json::json!({"title": 5});
+        let r = decode_json(&json);
+        assert!(matches!(r, Err(BundleError::BadPostmortem(_))));
     }
 
     #[test]
