@@ -28,7 +28,14 @@ import path from 'node:path';
 const SERVICES_FILE = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'otel-demo-config', 'flag-services.json');
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const FILE = process.env.FLAGD_FILE ?? path.join(here, '..', 'opentelemetry-demo', 'src', 'flagd', 'demo.flagd.json');
+const REAL_FILE = path.join(here, '..', 'opentelemetry-demo', 'src', 'flagd', 'demo.flagd.json');
+const FILE = process.env.FLAGD_FILE ?? REAL_FILE;
+// A leftover FLAGD_FILE in a shell once pointed `reset` at a deleted temp file: the reset
+// failed, the demo kept a fault switched on, and later measurements were contaminated.
+// Say so every time the override is in use, so it cannot hide.
+if (process.env.FLAGD_FILE && path.resolve(process.env.FLAGD_FILE) !== path.resolve(REAL_FILE)) {
+  console.error(`note: FLAGD_FILE is set, so this edits ${FILE} and NOT the demo's real flag file`);
+}
 
 function load() {
   const text = readFileSync(FILE, 'utf8');

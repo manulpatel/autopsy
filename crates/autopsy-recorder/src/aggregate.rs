@@ -558,6 +558,7 @@ impl Aggregator {
     ///    cannot see the stale stretch of a SHORT recording (the stale buckets are most of
     ///    it, so the median is the stale level). The number of services is bounded, so a
     ///    traffic flood cannot fool it.
+    ///
     /// The recording starts at the first bucket that begins `LIVE_RUN` live buckets in a row.
     ///
     /// Safe by construction, three ways. Even traffic from the first span gives the oldest

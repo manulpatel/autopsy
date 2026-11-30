@@ -205,6 +205,7 @@ async function runOne(name, scn) {
   const shop = await fetch(SHOP, { signal: AbortSignal.timeout(8000) }).catch(() => null);
   if (!shop || !shop.ok) throw new Error(`the shop does not answer at ${SHOP}`);
   if (!(await portIsFree())) throw new Error('something already listens on 127.0.0.1:4318 (stop that recorder first)');
+  if (process.env.FLAGD_FILE) throw new Error('FLAGD_FILE is set in this shell: the runner must edit the demo\'s real flag file. Unset it.');
   flagCommand(['reset']);
   if (!allFlagsOff()) throw new Error('could not switch every flag off');
   // 2. Record.
