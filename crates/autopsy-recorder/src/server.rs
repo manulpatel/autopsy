@@ -315,16 +315,30 @@ pub async fn run_aggregator(
                 let _ = reply.send(aggregator.add_change(received_at_secs, draft));
             }
             Msg::Snapshot { reply } => {
+                report_left_out(&aggregator);
                 // The requester may have gone: ignore a failed send.
                 let _ = reply.send(aggregator.build_bundle());
             }
             Msg::Finish { reply } => {
+                report_left_out(&aggregator);
                 let _ = reply.send(aggregator.build_bundle());
                 snapshot_tx.send_replace(aggregator.snapshot());
                 break;
             }
         }
         snapshot_tx.send_replace(aggregator.snapshot());
+    }
+}
+
+/// Say so when an export leaves out spans from before the recording went live. Run only
+/// at export (it scans the stored buckets), never per batch.
+fn report_left_out(aggregator: &Aggregator) {
+    let left_out = aggregator.spans_before_live();
+    if left_out > 0 {
+        eprintln!(
+            "note: {left_out} spans from before the recording went live (a slow exporter's late \
+             spans) were left out of the bundle, so they do not stretch its start"
+        );
     }
 }
 

@@ -148,6 +148,14 @@ pub enum ChangeError {
     Reserved,
 }
 
+/// How many buckets in a row must be "live" for the recording to count as started.
+const LIVE_RUN: usize = 3;
+/// The presence rule only applies to a system with at least this many services (with
+/// fewer, "half of them" is not a meaningful sign that the system has started).
+const PRESENCE_MIN_SERVICES: usize = 4;
+/// Skipping a sparse start must never throw away more than this share of all spans.
+const MAX_LEFT_OUT_PERCENT: u64 = 10;
+
 /// Change ids starting with this are reserved for deploys derived from the traces.
 pub const RESERVED_ID_PREFIX: &str = "dep-";
 
@@ -535,6 +543,95 @@ impl Aggregator {
         Ok(())
     }
 
+    // ----- where the recording becomes live -----
+
+    /// The first bucket of the recording, ignoring a sparse stretch before the system went
+    /// live. Measured on the real demo (2026-11-30): ONE service (`quote`) delivers its spans
+    /// about ten minutes late (median lag 566 s, the others 12 to 19 s), so when a recorder
+    /// starts, its first ten minutes of buckets hold only that trickle, from 1 service out of
+    /// 17, and the export window used to begin there.
+    ///
+    /// A bucket is LIVE when both of these hold:
+    ///  - volume: it holds at least half of the median bucket total (over all services); and
+    ///  - presence: when the system has at least `PRESENCE_MIN_SERVICES` services, at least
+    ///    half of the most services seen in any one bucket are present in it. Volume alone
+    ///    cannot see the stale stretch of a SHORT recording (the stale buckets are most of
+    ///    it, so the median is the stale level). The number of services is bounded, so a
+    ///    traffic flood cannot fool it.
+    /// The recording starts at the first bucket that begins `LIVE_RUN` live buckets in a row.
+    ///
+    /// Safe by construction, three ways. Even traffic from the first span gives the oldest
+    /// bucket, so ordinary recordings are unchanged. If no live run exists, or skipping would
+    /// leave out more than `MAX_LEFT_OUT_PERCENT` of all spans (a "sparse" start is low
+    /// volume by definition; a big one is real data, such as a flapping system), everything
+    /// is kept. And it depends only on the stored buckets, never on arrival order or the
+    /// clock, so property A1 (same spans, any order, same bundle) still holds. Skipped spans
+    /// are reported by `spans_before_live()`.
+    fn live_start(&self, end: BucketTs) -> Option<BucketTs> {
+        let first = self.series.keys().next().map(|(bucket, _)| *bucket)?;
+        // Per bucket: total spans, and which services were present.
+        let mut totals: BTreeMap<BucketTs, (u64, usize)> = BTreeMap::new();
+        for ((bucket, _), stats) in &self.series {
+            if *bucket < end {
+                let entry = totals.entry(*bucket).or_default();
+                entry.0 += stats.count();
+                entry.1 += 1;
+            }
+        }
+        // Buckets with no spans at all count as (0, 0): a gap is what we look past.
+        let mut ordered: Vec<(BucketTs, u64, usize)> = Vec::new();
+        let mut at = first;
+        while at < end {
+            let (spans, present) = totals.get(&at).copied().unwrap_or((0, 0));
+            ordered.push((at, spans, present));
+            at = BucketTs::from_unix_secs(at.secs().saturating_add(BUCKET_SECS));
+        }
+        if ordered.len() < 2 * LIVE_RUN {
+            return Some(first);
+        }
+        let mut sorted: Vec<u64> = ordered.iter().map(|(_, n, _)| *n).collect();
+        sorted.sort_unstable();
+        let median = sorted.get((sorted.len() - 1) / 2).copied().unwrap_or(0);
+        if median == 0 {
+            return Some(first);
+        }
+        let max_present = ordered.iter().map(|(_, _, p)| *p).max().unwrap_or(0);
+        let presence_matters = max_present >= PRESENCE_MIN_SERVICES;
+        let is_live = |spans: u64, present: usize| {
+            u128::from(spans) * 2 >= u128::from(median)
+                && (!presence_matters || present * 2 >= max_present)
+        };
+        let start_index = (0..ordered.len()).find(|&index| {
+            ordered
+                .get(index..index + LIVE_RUN)
+                .is_some_and(|run| run.iter().all(|(_, n, p)| is_live(*n, *p)))
+        })?;
+        if start_index == 0 {
+            return Some(first);
+        }
+        let left_out: u64 = ordered[..start_index].iter().map(|(_, n, _)| *n).sum();
+        let all: u64 = ordered.iter().map(|(_, n, _)| *n).sum();
+        if u128::from(left_out) * 100 > u128::from(all) * u128::from(MAX_LEFT_OUT_PERCENT) {
+            return Some(first);
+        }
+        ordered.get(start_index).map(|(bucket, _, _)| *bucket)
+    }
+
+    /// Count the spans that `build_bundle` leaves out because they came before the
+    /// recording went live. Separate from `build_bundle` (which takes `&self`) so that
+    /// taking a snapshot still changes nothing; it is called when a bundle is exported.
+    pub fn spans_before_live(&self) -> u64 {
+        let Some(end) = self.newest else { return 0 };
+        let Some(start) = self.live_start(end) else {
+            return 0;
+        };
+        self.series
+            .iter()
+            .filter(|((bucket, _), _)| *bucket < start)
+            .map(|(_, stats)| stats.count())
+            .sum()
+    }
+
     // ----- export -----
 
     /// Build the bundle: whole COMPLETE buckets, from the oldest retained one
@@ -543,19 +640,14 @@ impl Aggregator {
     /// just before the window can be the cause of what happens inside it.
     pub fn build_bundle(&self) -> Result<Bundle, ExportError> {
         let end = self.newest.ok_or(ExportError::NothingRecorded)?;
-        let start = self
-            .series
-            .keys()
-            .next()
-            .map(|(bucket, _)| *bucket)
-            .ok_or(ExportError::NothingRecorded)?;
+        let start = self.live_start(end).ok_or(ExportError::NothingRecorded)?;
         if end <= start {
             return Err(ExportError::NothingRecorded);
         }
         let series = self
             .series
             .iter()
-            .filter(|((bucket, _), _)| *bucket < end)
+            .filter(|((bucket, _), _)| *bucket >= start && *bucket < end)
             .map(|((bucket, service), stats)| SeriesEntry {
                 service: service.clone(),
                 bucket: *bucket,
@@ -565,7 +657,7 @@ impl Aggregator {
         let edges = self
             .edges
             .iter()
-            .filter(|((bucket, _), _)| *bucket < end)
+            .filter(|((bucket, _), _)| *bucket >= start && *bucket < end)
             .map(|((bucket, edge), stats)| EdgeEntry {
                 edge: edge.clone(),
                 bucket: *bucket,
@@ -574,7 +666,7 @@ impl Aggregator {
             .collect();
         let mut exemplars = Vec::new();
         for ((bucket, service), traces) in &self.exemplars {
-            if *bucket >= end {
+            if *bucket < start || *bucket >= end {
                 continue;
             }
             let mut error_traces = Vec::new();
@@ -657,6 +749,240 @@ mod tests {
             reverts: reverts.map(ChangeId::new),
             source: None,
         }
+    }
+
+    // ----- the start of a recording (found on the real demo, 2026-11-30) -----
+
+    /// A busy service sends `per_bucket` spans in every bucket from `first` to `last`
+    /// (bucket numbers from T0). Each span has its own ids so none is a duplicate.
+    fn busy(
+        service: usize,
+        first: i64,
+        last: i64,
+        per_bucket: u32,
+        id_base: u32,
+    ) -> Vec<Observation> {
+        let mut spans = Vec::new();
+        for bucket in first..=last {
+            for k in 0..per_bucket {
+                let id = id_base + u32::try_from(bucket - first).unwrap_or(0) * per_bucket + k;
+                let mut o = obs(service, Kind::Server, 0, None, T0 + bucket * 10 + 5);
+                o.trace_id = id.to_be_bytes().repeat(4).try_into().expect("16 bytes");
+                o.span_id = u64::from(id).to_be_bytes();
+                spans.push(o);
+            }
+        }
+        spans
+    }
+
+    /// The real shape (a 27-minute recording, 162 buckets): one slow exporter (`quote`)
+    /// delivers a trickle that ended long before anything else, then silence, then every
+    /// service at full volume. The window used to start at the trickle.
+    #[test]
+    fn a_trickle_of_stale_spans_does_not_define_the_start_of_the_recording() {
+        let mut agg = Aggregator::new(Limits::default());
+        let mut spans = busy(9, 0, 22, 10, 1_000_000); // the lazy exporter: buckets 0..22, 10 spans each
+        spans.extend(busy(0, 55, 160, 400, 2_000_000)); // live traffic from bucket 55
+        spans.extend(busy(1, 55, 160, 300, 3_000_000));
+        agg.ingest(T0 + 161 * 10, spans);
+        let bundle = agg.build_bundle().expect("bundle");
+        let start = bundle.window().start.secs();
+        assert!(
+            start >= T0 + 55 * 10,
+            "the recording must start where the system became live (bucket 55), not at the stale trickle; started at bucket {}",
+            (start - T0) / 10
+        );
+        // The stale spans are not lost silently: they are counted.
+        assert_eq!(agg.spans_before_live(), 23 * 10);
+        // Nothing live was dropped: every live span is in the bundle.
+        let counted: u64 = bundle.series().iter().map(|e| e.stats.count()).sum();
+        assert_eq!(counted, (160 - 55) * 700);
+    }
+
+    /// A recording that is mostly sparse has no clear start, and keeps everything. The
+    /// stretch cannot be "most of the recording": that would throw away the recording.
+    #[test]
+    fn a_recording_that_is_mostly_sparse_keeps_everything() {
+        let mut agg = Aggregator::new(Limits::default());
+        let mut spans = busy(9, 0, 60, 10, 1_000_000); // 61 sparse buckets
+        spans.extend(busy(0, 61, 80, 400, 2_000_000)); // then only 20 live buckets
+        agg.ingest(T0 + 81 * 10, spans);
+        let bundle = agg.build_bundle().expect("bundle");
+        assert_eq!(bundle.window().start.secs(), T0);
+        assert_eq!(agg.spans_before_live(), 0);
+    }
+
+    /// `per_bucket` spans from one service in each of `buckets` (a list of bucket numbers).
+    fn spans_in(
+        service: usize,
+        buckets: &[i64],
+        per_bucket: u32,
+        id_base: u32,
+    ) -> Vec<Observation> {
+        let mut spans = Vec::new();
+        for (n, bucket) in buckets.iter().enumerate() {
+            for k in 0..per_bucket {
+                let id = id_base + u32::try_from(n).unwrap_or(0) * per_bucket + k;
+                let mut o = obs(service, Kind::Server, 0, None, T0 + bucket * 10 + 5);
+                o.trace_id = id.to_be_bytes().repeat(4).try_into().expect("16 bytes");
+                o.span_id = u64::from(id).to_be_bytes();
+                spans.push(o);
+            }
+        }
+        spans
+    }
+
+    /// The boundary: a bucket with exactly half of the median total is live, one span
+    /// fewer is sparse. 10 buckets at `edge` spans, then 60 at 100.
+    fn start_with_edge(edge: u32) -> i64 {
+        let mut agg = Aggregator::new(Limits::default());
+        let mut spans = spans_in(0, &(0..10).collect::<Vec<_>>(), edge, 1_000_000);
+        spans.extend(spans_in(0, &(10..70).collect::<Vec<_>>(), 100, 5_000_000));
+        agg.ingest(T0 + 71 * 10, spans);
+        (agg.build_bundle().expect("bundle").window().start.secs() - T0) / 10
+    }
+
+    #[test]
+    fn exactly_half_of_the_median_is_live_and_one_span_less_is_sparse() {
+        assert_eq!(
+            start_with_edge(50),
+            0,
+            "50 of a median of 100 is live: nothing is skipped"
+        );
+        assert_eq!(
+            start_with_edge(49),
+            10,
+            "49 is sparse: the 10 buckets are skipped"
+        );
+        assert_eq!(start_with_edge(10), 10);
+        assert_eq!(start_with_edge(100), 0);
+    }
+
+    /// Why there is a cap on what may be left out. Live and sparse buckets alternate for
+    /// most of the recording, so there is no run of three live buckets until late. The
+    /// recording is flapping, not warming up: skipping the start would throw away 44% of
+    /// the spans, and none of it may be thrown away.
+    #[test]
+    fn an_uneven_start_that_never_settles_is_kept_whole() {
+        let mut agg = Aggregator::new(Limits::default());
+        let alternating_live: Vec<i64> = (0..60).filter(|b| b % 2 == 0).collect();
+        let alternating_sparse: Vec<i64> = (0..60).filter(|b| b % 2 == 1).collect();
+        let mut spans = spans_in(0, &alternating_live, 100, 1_000_000);
+        spans.extend(spans_in(0, &alternating_sparse, 5, 2_000_000));
+        spans.extend(spans_in(0, &(60..100).collect::<Vec<_>>(), 100, 3_000_000));
+        agg.ingest(T0 + 101 * 10, spans);
+        let bundle = agg.build_bundle().expect("bundle");
+        assert_eq!(bundle.window().start.secs(), T0);
+        assert_eq!(agg.spans_before_live(), 0);
+    }
+
+    /// The case that defeated the volume rule on the real demo (a 17-minute snapshot, 104
+    /// buckets): the stale trickle from ONE service is most of the recording, so the
+    /// median bucket is itself sparse. Only the number of services present tells the two
+    /// apart: 1 of 16 against 16 of 16.
+    #[test]
+    fn in_a_short_recording_one_service_alone_is_not_the_system_being_live() {
+        let mut agg = Aggregator::new(Limits::default());
+        let mut spans = busy(9, 0, 89, 10, 1_000_000); // one lazy service for 90 buckets
+        for service in 0..16 {
+            // sixteen services, from bucket 90 on, 14 buckets
+            spans.extend(busy(
+                service,
+                90,
+                103,
+                40,
+                10_000_000 + u32::try_from(service).unwrap_or(0) * 100_000,
+            ));
+        }
+        agg.ingest(T0 + 104 * 10, spans);
+        let bundle = agg.build_bundle().expect("bundle");
+        assert_eq!(
+            (bundle.window().start.secs() - T0) / 10,
+            90,
+            "the recording must start where the services arrive, not at the lone trickle"
+        );
+        assert_eq!(agg.spans_before_live(), 90 * 10);
+    }
+
+    /// The same, but the skipped part would be more than 10% of all spans: that is real
+    /// data (for example a system that really was that quiet), not a stale trickle.
+    #[test]
+    fn a_start_that_holds_a_big_share_of_the_spans_is_never_left_out() {
+        let mut agg = Aggregator::new(Limits::default());
+        let mut spans = busy(9, 0, 29, 40, 1_000_000); // one service, but 30 buckets x 40 = 1200 spans
+        for service in 0..16 {
+            spans.extend(busy(
+                service,
+                30,
+                33,
+                3,
+                10_000_000 + u32::try_from(service).unwrap_or(0) * 100_000,
+            ));
+        }
+        agg.ingest(T0 + 34 * 10, spans);
+        // 1200 of 1200 + 16*4*3 = 1392 spans (86%) would be left out: refuse to.
+        let bundle = agg.build_bundle().expect("bundle");
+        assert_eq!(bundle.window().start.secs(), T0);
+        assert_eq!(agg.spans_before_live(), 0);
+    }
+
+    /// With three services "half of them present" means nothing: one quiet service is
+    /// not a system that has not started. Presence only applies from four services on.
+    #[test]
+    fn a_small_system_is_judged_on_volume_alone() {
+        let mut agg = Aggregator::new(Limits::default());
+        // Service 0 alone for the first 3 buckets, then all three, at the same volume per
+        // bucket. If presence were applied to a 3-service system, those 3 buckets would be
+        // skipped: 360 of 7,200 spans is 5%, under the cap, so ONLY the threshold of four
+        // services keeps them.
+        let mut spans = busy(0, 0, 2, 120, 1_000_000);
+        spans.extend(busy(0, 3, 59, 40, 2_000_000));
+        spans.extend(busy(1, 3, 59, 40, 3_000_000));
+        spans.extend(busy(2, 3, 59, 40, 4_000_000));
+        agg.ingest(T0 + 60 * 10, spans);
+        let bundle = agg.build_bundle().expect("bundle");
+        assert_eq!(
+            bundle.window().start.secs(),
+            T0,
+            "volume is steady, so nothing is skipped"
+        );
+        assert_eq!(agg.spans_before_live(), 0);
+    }
+
+    /// A service that is merely absent from some buckets must not make them "not live":
+    /// presence is "at least half of the most services seen", not "all of them". Here one
+    /// of eight services joins at bucket 4 of 60: if "all" were required, the first 4
+    /// buckets would be skipped, which is 4 of 60 buckets (under the 10% cap), so the
+    /// presence rule itself is what is being tested.
+    #[test]
+    fn one_missing_service_does_not_make_a_bucket_sparse() {
+        let mut agg = Aggregator::new(Limits::default());
+        let mut spans = Vec::new();
+        for service in 0..8_usize {
+            let first = if service == 7 { 4 } else { 0 };
+            spans.extend(busy(
+                service,
+                first,
+                59,
+                30,
+                1_000_000 + u32::try_from(service).unwrap_or(0) * 200_000,
+            ));
+        }
+        agg.ingest(T0 + 60 * 10, spans);
+        let bundle = agg.build_bundle().expect("bundle");
+        assert_eq!(bundle.window().start.secs(), T0);
+        assert_eq!(agg.spans_before_live(), 0);
+    }
+
+    #[test]
+    fn steady_traffic_from_the_first_span_keeps_every_bucket() {
+        let mut agg = Aggregator::new(Limits::default());
+        let mut spans = busy(0, 0, 30, 400, 1);
+        spans.extend(busy(1, 0, 30, 300, 5_000_000));
+        agg.ingest(T0 + 31 * 10, spans);
+        let bundle = agg.build_bundle().expect("bundle");
+        assert_eq!(bundle.window().start.secs(), T0);
+        assert_eq!(agg.spans_before_live(), 0);
     }
 
     // ----- examples -----
@@ -1052,6 +1378,30 @@ mod tests {
 
     fn exported(agg: &Aggregator) -> Option<Bundle> {
         agg.build_bundle().ok()
+    }
+
+    proptest! {
+        /// The live start depends only on the stored buckets, so any order and any
+        /// batching of the same spans give the same bundle, including the same start
+        /// (the sparse stretch before it is left out in every case).
+        #[test]
+        fn the_live_start_does_not_depend_on_arrival_order(
+            sparse in 0_i64..30,
+            per_bucket in 5_u32..40,
+            seed in any::<u64>(),
+            chunk in 1_usize..400,
+        ) {
+            let mut spans = busy(9, 0, sparse.max(1) - 1, 6, 1_000_000);
+            spans.extend(busy(0, sparse, sparse + 60, per_bucket, 2_000_000));
+            let reference = run_in_chunks(spans.clone(), spans.len().max(1), Limits::default());
+            let shuffled_run = run_in_chunks(shuffled(spans, seed), chunk, Limits::default());
+            let (a, b) = (reference.build_bundle(), shuffled_run.build_bundle());
+            prop_assert_eq!(a.is_ok(), b.is_ok());
+            if let (Ok(a), Ok(b)) = (a, b) {
+                prop_assert_eq!(a, b);
+            }
+            prop_assert_eq!(reference.spans_before_live(), shuffled_run.spans_before_live());
+        }
     }
 
     proptest! {
