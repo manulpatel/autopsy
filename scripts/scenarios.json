@@ -1,0 +1,101 @@
+{
+  "_note": "Failure scenarios for the OpenTelemetry Demo. Each is recorded as its own bundle by scripts/run-scenario.mjs. 'expected' is written BEFORE the run and is never edited afterwards; a miss is reported as a miss. Times are seconds after the recorder started receiving traffic. 'reverts_step' means: tell the recorder this change undoes the change made by that earlier step (0-based index).",
+  "defaults": { "baseline_s": 200 },
+  "scenarios": {
+    "no-fault": {
+      "description": "Control. Nothing is changed. Autopsy must report no incident.",
+      "total_s": 400,
+      "steps": [],
+      "expected": { "incident": false, "note": "False-alarm check. The first real run (no fault) failed this." }
+    },
+    "payment-50": {
+      "description": "The base case: payment fails half of its charge calls, then is fixed.",
+      "total_s": 560,
+      "steps": [
+        { "at_s": 200, "flag": "paymentFailure", "variant": "50%" },
+        { "at_s": 380, "flag": "paymentFailure", "variant": "off", "reverts_step": 0 }
+      ],
+      "expected": { "incident": true, "sites": ["payment"], "top_change_step": 0, "revert": "confirmed" }
+    },
+    "payment-stages": {
+      "description": "One fault that gets worse in three stages, then is fixed.",
+      "total_s": 700,
+      "steps": [
+        { "at_s": 200, "flag": "paymentFailure", "variant": "25%" },
+        { "at_s": 320, "flag": "paymentFailure", "variant": "75%" },
+        { "at_s": 440, "flag": "paymentFailure", "variant": "100%" },
+        { "at_s": 560, "flag": "paymentFailure", "variant": "off", "reverts_step": 0 }
+      ],
+      "expected": { "incident": true, "sites": ["payment"], "steps": 3, "note": "Each stage should be a step explained by its own change. Needs payment to be judged." }
+    },
+    "payment-unreachable": {
+      "description": "Checkout cannot reach payment. Payment itself is healthy but receives no calls.",
+      "total_s": 560,
+      "steps": [
+        { "at_s": 200, "flag": "paymentUnreachable", "variant": "on" },
+        { "at_s": 380, "flag": "paymentUnreachable", "variant": "off", "reverts_step": 0 }
+      ],
+      "expected": { "incident": true, "sites": ["checkout"], "silent": ["payment"], "top_change_step": 0, "note": "payment only shows as silent, which needs silence detection (spec 09 D3b). Without it, the answer is checkout only." }
+    },
+    "two-faults": {
+      "description": "Two independent faults two minutes apart. Checkout calls both, so it is a victim of both.",
+      "total_s": 640,
+      "steps": [
+        { "at_s": 200, "flag": "paymentFailure", "variant": "50%" },
+        { "at_s": 320, "flag": "cartFailure", "variant": "100%" },
+        { "at_s": 440, "flag": "paymentFailure", "variant": "off", "reverts_step": 0 },
+        { "at_s": 480, "flag": "cartFailure", "variant": "off", "reverts_step": 1 }
+      ],
+      "expected": { "incident": true, "sites": ["payment", "cart"], "victims": ["checkout"], "note": "cartFailure only fails EmptyCart calls (flag table), so cart may be hard to see. Unsure." }
+    },
+    "slow-shipping": {
+      "description": "A slow fault: shipping answers non-US requests 5 seconds late. Few errors.",
+      "total_s": 560,
+      "steps": [
+        { "at_s": 200, "flag": "intlShippingSlowdown", "variant": "5sec" },
+        { "at_s": 380, "flag": "intlShippingSlowdown", "variant": "off", "reverts_step": 0 }
+      ],
+      "expected": { "incident": true, "sites": ["shipping"], "signal": "latency", "note": "Only some requests slow down, so the median may not move; the p95 signal (spec 09 D1.3) should. Unsure." }
+    },
+    "flapping": {
+      "description": "A fault switched on, off, on, off. Each undo must link to the right change.",
+      "total_s": 560,
+      "steps": [
+        { "at_s": 200, "flag": "paymentFailure", "variant": "50%" },
+        { "at_s": 280, "flag": "paymentFailure", "variant": "off", "reverts_step": 0 },
+        { "at_s": 360, "flag": "paymentFailure", "variant": "50%" },
+        { "at_s": 440, "flag": "paymentFailure", "variant": "off", "reverts_step": 2 }
+      ],
+      "expected": { "incident": true, "sites": ["payment"], "note": "Four changes; the second reverts the first, the fourth reverts the third." }
+    },
+    "decoy": {
+      "description": "A harmless change on another service just before the real fault.",
+      "total_s": 580,
+      "steps": [
+        { "at_s": 170, "flag": "adManualGc", "variant": "on" },
+        { "at_s": 200, "flag": "paymentFailure", "variant": "50%" },
+        { "at_s": 380, "flag": "paymentFailure", "variant": "off", "reverts_step": 1 },
+        { "at_s": 400, "flag": "adManualGc", "variant": "off", "reverts_step": 0 }
+      ],
+      "expected": { "incident": true, "sites": ["payment"], "top_change_step": 1, "note": "adManualGc may or may not hurt ad. Whatever it does, the top change for payment must be the payment flag." }
+    },
+    "kafka-dead": {
+      "description": "A consumer leaves its group and goes silent. No errors, no slow requests.",
+      "total_s": 560,
+      "steps": [
+        { "at_s": 200, "flag": "kafkaConsumerDead", "variant": "on" },
+        { "at_s": 380, "flag": "kafkaConsumerDead", "variant": "off", "reverts_step": 0 }
+      ],
+      "expected": { "incident": true, "silent": ["fraud-detection"], "note": "Expected MISS before silence detection (spec 09 D3b)." }
+    },
+    "pii-privacy": {
+      "description": "Raw card numbers are written into span attributes. A bundle must never contain them.",
+      "total_s": 400,
+      "steps": [
+        { "at_s": 150, "flag": "emitRawPii", "variant": "on" },
+        { "at_s": 300, "flag": "emitRawPii", "variant": "off", "reverts_step": 0 }
+      ],
+      "expected": { "incident": false, "privacy": "no card number or email in the decoded bundle", "note": "Also checks that the flag is not mistaken for a fault." }
+    }
+  }
+}

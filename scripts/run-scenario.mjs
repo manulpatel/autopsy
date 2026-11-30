@@ -1,0 +1,276 @@
+#!/usr/bin/env node
+// Run failure scenarios against the OpenTelemetry Demo and record each one.
+//
+//   node scripts/run-scenario.mjs list
+//   node scripts/run-scenario.mjs run payment-50            (one scenario)
+//   node scripts/run-scenario.mjs run no-fault payment-50   (several, in order)
+//   node scripts/run-scenario.mjs run all
+//
+// For each scenario this script:
+//   1. checks the demo answers, the recorder port is free and every flag is off;
+//   2. starts a fresh `autopsy-recorder record` and waits for live traffic;
+//   3. applies each flag change at its time (through scripts/demo-flag.mjs, which
+//      edits the flag file and tells the recorder, with the right revert link);
+//   4. stops the recorder (same as Ctrl-C), analyses the bundle, and compares the
+//      result with the `expected` block of scripts/scenarios.json, which was
+//      written BEFORE any run and is not edited afterwards;
+//   5. always puts every flag back to off, also when it fails or is interrupted.
+//
+// Set AUTOPSY_BIN to a copy of the recorder so a rebuild during a long run cannot change it.
+// Results go to $SCENARIO_OUT (default /tmp/autopsy/scenarios): one .autopsy and one
+// .result.json per scenario, and summary.md. Every run is kept; nothing is overwritten
+// except the same scenario's earlier files, so rename them first to keep both.
+// No dependencies. Needs: a built recorder (cargo build --release -p autopsy-recorder),
+// the demo running with our layers (otel-demo-config/README.md), node 22.
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.join(here, '..');
+const BIN = process.env.AUTOPSY_BIN ?? path.join(ROOT, 'target', 'release', 'autopsy-recorder');
+const FLAG = path.join(here, 'demo-flag.mjs');
+const OUT = process.env.SCENARIO_OUT ?? '/tmp/autopsy/scenarios';
+const RECORDER = 'http://127.0.0.1:4318';
+const SHOP = 'http://localhost:8080/';
+const SETTLE_S = 30; // after traffic is seen, before the clock starts (lets a queue replay finish)
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const t0wall = Date.now();
+const stamp = () => `[${String(Math.round((Date.now() - t0wall) / 1000)).padStart(5)}s]`;
+const log = (...a) => console.log(stamp(), ...a);
+
+async function getJson(url, ms = 4000) {
+  const r = await fetch(url, { signal: AbortSignal.timeout(ms) });
+  if (!r.ok) throw new Error(`${url} answered ${r.status}`);
+  return r.json();
+}
+
+function flagCommand(args) {
+  const r = spawnSync('node', [FLAG, ...args], { encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`demo-flag ${args.join(' ')} failed: ${(r.stderr || r.stdout).trim()}`);
+  return r.stdout;
+}
+
+function allFlagsOff() {
+  return !flagCommand(['list']).split('\n').some((l) => /^\* [a-zA-Z]/.test(l));
+}
+
+async function waitForTraffic() {
+  let last = -1;
+  for (let i = 0; i < 60; i++) {
+    try {
+      const s = await getJson(`${RECORDER}/status`);
+      const n = s.aggregator.stats.spans_counted;
+      if (n > 200 && n > last) return n;
+      last = n;
+    } catch { /* not up yet */ }
+    await sleep(2000);
+  }
+  throw new Error('no traffic reached the recorder in 2 minutes (is the demo up, and our collector layer loaded?)');
+}
+
+async function portIsFree() {
+  try { await getJson(`${RECORDER}/status`, 1500); return false; } catch { return true; }
+}
+
+function startRecorder(outFile, logFile) {
+  const child = spawn(BIN, ['record', '--out', outFile], { stdio: ['ignore', 'pipe', 'pipe'] });
+  child.stdout.on('data', (d) => appendFileSync(logFile, d));
+  child.stderr.on('data', (d) => appendFileSync(logFile, d));
+  child.exited = new Promise((res) => child.on('exit', (code) => res(code)));
+  return child;
+}
+
+async function stopRecorder(child) {
+  if (!child || child.exitCode !== null) return;
+  child.kill('SIGINT'); // the same as Ctrl-C: drain the queue, then write the file
+  await Promise.race([child.exited, sleep(30000)]);
+}
+
+/** Luhn checksum: the check digit every payment card number carries. */
+export function luhnOk(digits) {
+  let sum = 0;
+  for (let i = 0; i < digits.length; i++) {
+    let d = Number(digits[digits.length - 1 - i]);
+    if (i % 2 === 1) { d *= 2; if (d > 9) d -= 9; }
+    sum += d;
+  }
+  return digits.length >= 13 && digits.length <= 19 && sum % 10 === 0;
+}
+
+/**
+ * Pure: card-number-looking strings in `text`. Two shapes only, so that ordinary
+ * numbers in a bundle (counts, timestamps, hex trace ids) are not mistaken for cards:
+ * digits in groups ("4432-8015-6152-0454"), or a QUOTED run of 13 to 19 digits
+ * that passes the Luhn check. A bundle's numbers are not quoted.
+ */
+export function findCardNumbers(text) {
+  const grouped = (text.match(/\b\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{1,7}\b/g) ?? []);
+  const quoted = [...text.matchAll(/"(\d{13,19})"/g)].map((m) => m[1]).filter(luhnOk);
+  return [...grouped, ...quoted];
+}
+
+/** Pure: compare the report with the expected block. Returns a list of checks. */
+export function evaluate(expected, stepIds, report, bundleText) {
+  const checks = [];
+  const add = (name, expectedValue, actual, ok, note) => checks.push({ name, expected: expectedValue, actual, ok, note });
+  const sites = report.sites.map((s) => s.service).sort();
+  add('incident', expected.incident, report.incident_onset !== null, expected.incident === (report.incident_onset !== null));
+  if (expected.sites) {
+    const missing = expected.sites.filter((s) => !sites.includes(s));
+    const extra = sites.filter((s) => !expected.sites.includes(s));
+    add('sites found (recall)', expected.sites, sites, missing.length === 0, missing.length ? `missed: ${missing.join(', ')}` : undefined);
+    add('no extra sites (precision)', [], extra, extra.length === 0, extra.length ? `false: ${extra.join(', ')}` : undefined);
+  } else if (expected.incident === false) {
+    add('no extra sites (precision)', [], sites, sites.length === 0, sites.length ? `false: ${sites.join(', ')}` : undefined);
+  }
+  if (expected.top_change_step !== undefined) {
+    const want = stepIds[expected.top_change_step] ?? '(not recorded)';
+    const got = report.ranking[0]?.change ?? '(none)';
+    add('top change', want, got, want === got);
+  }
+  if (expected.revert) {
+    const entry = report.ranking.find((r) => r.change === stepIds[0]);
+    const got = entry ? entry.evidence.status : '(change not ranked)';
+    add('revert evidence', expected.revert, got, got === expected.revert);
+  }
+  if (expected.steps !== undefined) {
+    const got = report.sites[0]?.steps.length ?? 0;
+    add('steps in first site', expected.steps, got, got === expected.steps);
+  }
+  if (expected.silent) {
+    const got = report.sites.filter((s) => s.signal === 'traffic_drop').map((s) => s.service);
+    const ok = expected.silent.every((s) => got.includes(s));
+    add('silent services', expected.silent, got, ok, ok ? undefined : 'needs silence detection (spec 09 D3b)');
+  }
+  if (expected.signal) {
+    const got = report.sites[0]?.signal ?? '(none)';
+    add('signal', expected.signal, got, got === expected.signal);
+  }
+  if (expected.privacy) {
+    const hits = [...findCardNumbers(bundleText), ...(bundleText.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g) ?? [])].slice(0, 5);
+    add('privacy (no card number or email in bundle)', 'none', hits.length ? hits : 'none', hits.length === 0);
+  }
+  return checks;
+}
+
+async function runOne(name, scn) {
+  mkdirSync(OUT, { recursive: true });
+  const outFile = path.join(OUT, `${name}.autopsy`);
+  const logFile = path.join(OUT, `${name}.recorder.log`);
+  writeFileSync(logFile, '');
+  log(`=== ${name}: ${scn.description}`);
+  // 1. Preconditions.
+  const shop = await fetch(SHOP, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+  if (!shop || !shop.ok) throw new Error(`the shop does not answer at ${SHOP}`);
+  if (!(await portIsFree())) throw new Error('something already listens on 127.0.0.1:4318 (stop that recorder first)');
+  flagCommand(['reset']);
+  if (!allFlagsOff()) throw new Error('could not switch every flag off');
+  // 2. Record.
+  const recorder = startRecorder(outFile, logFile);
+  const stepIds = [];
+  const applied = [];
+  try {
+    for (let i = 0; i < 20 && (await portIsFree()); i++) await sleep(500);
+    const seen = await waitForTraffic();
+    log(`traffic reaches the recorder (${seen} spans); settling ${SETTLE_S}s`);
+    await sleep(SETTLE_S * 1000);
+    const start = Date.now();
+    const elapsed = () => (Date.now() - start) / 1000;
+    // 3. The scenario.
+    for (const [index, step] of scn.steps.entries()) {
+      const wait = step.at_s - elapsed();
+      if (wait > 0) await sleep(wait * 1000);
+      const args = ['set', step.flag, step.variant, '--post', RECORDER];
+      if (step.reverts_step !== undefined) args.push('--reverts', stepIds[step.reverts_step]);
+      const out = flagCommand(args);
+      const id = /recorded (\S+) at (\d+)/.exec(out);
+      if (!id) throw new Error(`the recorder did not confirm the change: ${out.trim()}`);
+      stepIds[index] = id[1];
+      applied.push({ step: index, id: id[1], at_unix_secs: Number(id[2]), at_s: Math.round(elapsed()), flag: step.flag, variant: step.variant });
+      log(`step ${index}: ${step.flag} -> ${step.variant}  (${id[1]} at t+${Math.round(elapsed())}s)`);
+    }
+    const rest = scn.total_s - elapsed();
+    if (rest > 0) {
+      log(`waiting ${Math.round(rest)}s more`);
+      await sleep(rest * 1000);
+    }
+  } finally {
+    await stopRecorder(recorder);
+    try { flagCommand(['reset']); } catch (e) { log(`WARNING could not reset flags: ${e.message}`); }
+  }
+  // 4. Analyse and compare.
+  if (!existsSync(outFile)) throw new Error(`the recorder wrote no file; see ${logFile}`);
+  const analysis = spawnSync(BIN, ['analyze', outFile, '--json'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  if (analysis.status !== 0) throw new Error(`analyze failed: ${analysis.stderr}`);
+  const report = JSON.parse(analysis.stdout).report;
+  const bundleText = gunzipSync(readFileSync(outFile)).toString('utf8');
+  const checks = evaluate(scn.expected, stepIds, report, bundleText);
+  const result = {
+    scenario: name,
+    description: scn.description,
+    ran_at: new Date().toISOString(),
+    steps: applied,
+    expected: scn.expected,
+    found: {
+      incident_onset: report.incident_onset,
+      window_buckets: (report.window.end - report.window.start) / 10,
+      sites: report.sites.map((s) => ({ service: s.service, signal: s.signal, steps: s.steps.length, top_suspect: s.suspects[0]?.change ?? null })),
+      root_candidates: report.root_candidates,
+      top_change: report.ranking[0]?.change ?? null,
+      not_judged: report.services.filter((s) => s.status === 'no_baseline').map((s) => s.service),
+      notes: report.notes,
+    },
+    checks,
+    passed: checks.filter((c) => c.ok).length,
+    total: checks.length,
+  };
+  writeFileSync(path.join(OUT, `${name}.result.json`), JSON.stringify(result, null, 2));
+  for (const c of checks) log(`${c.ok ? 'PASS' : 'MISS'}  ${c.name}: expected ${JSON.stringify(c.expected)}, got ${JSON.stringify(c.actual)}${c.note ? ` (${c.note})` : ''}`);
+  log(`${name}: ${result.passed}/${result.total} checks passed`);
+  return result;
+}
+
+function summaryLine(r) {
+  return `| ${r.scenario} | ${r.passed}/${r.total} | ${r.checks.filter((c) => !c.ok).map((c) => `${c.name}${c.note ? ` (${c.note})` : ''}`).join('; ') || '-'} |`;
+}
+
+async function main(argv) {
+  const [command, ...names] = argv;
+  const all = JSON.parse(readFileSync(path.join(here, 'scenarios.json'), 'utf8')).scenarios;
+  if (command === 'list') {
+    for (const [n, s] of Object.entries(all)) console.log(`${n.padEnd(22)} ${String(s.total_s).padStart(4)}s  ${s.description}`);
+    return;
+  }
+  if (command !== 'run' || names.length === 0) {
+    console.error('usage: run-scenario.mjs list | run <name...|all>');
+    process.exit(2);
+  }
+  const chosen = names[0] === 'all' ? Object.keys(all) : names;
+  for (const n of chosen) if (!all[n]) throw new Error(`unknown scenario "${n}". Known: ${Object.keys(all).join(', ')}`);
+  if (!existsSync(BIN)) throw new Error(`build the recorder first: cargo build --release -p autopsy-recorder (${BIN})`);
+  mkdirSync(OUT, { recursive: true });
+  const results = [];
+  let interrupted = false;
+  process.on('SIGINT', () => { interrupted = true; log('interrupted: finishing this scenario cleanly, then stopping'); });
+  for (const [i, n] of chosen.entries()) {
+    if (interrupted) break;
+    try {
+      results.push(await runOne(n, all[n]));
+    } catch (error) {
+      log(`ERROR in ${n}: ${error.message}`);
+      results.push({ scenario: n, passed: 0, total: 1, checks: [{ name: 'run', ok: false, note: error.message }] });
+    }
+    if (i < chosen.length - 1 && !interrupted) await sleep(20000); // let the system settle between runs
+  }
+  const md = ['| scenario | passed | misses |', '|---|---|---|', ...results.map(summaryLine), ''].join('\n');
+  writeFileSync(path.join(OUT, 'summary.md'), md);
+  console.log('\n' + md);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main(process.argv.slice(2)).catch((e) => { console.error(`error: ${e.message}`); process.exit(1); });
+}

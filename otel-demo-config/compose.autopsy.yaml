@@ -1,14 +1,29 @@
 # Optional compose layer for recording the OpenTelemetry Demo with Autopsy.
 #
-# Why: on the first real run (2026-11-29) product-catalog sat at its 20 MiB
-# memory limit with GOMEMLIMIT=16MiB. Go's garbage collector then ran almost
-# all the time (about 200% CPU), its median latency was about 3 s, and
-# recommendation, which calls it, failed 90% of its requests. That is a broken
-# "normal" period before any fault is switched on. This layer gives it room.
-#
 # Use: add `-f ../otel-demo-config/compose.autopsy.yaml` after the demo's own
 # -f files (see README.md). Compose merges `environment` entries by name, so
-# GOMEMLIMIT below replaces the demo's value.
+# the values below replace the demo's.
+#
+# 1. product-catalog memory. On the first real run (2026-11-29) it sat at its
+#    20 MiB limit with GOMEMLIMIT=16MiB. Go's garbage collector then ran almost
+#    all the time (about 200% CPU), its median latency was about 3 s, and
+#    recommendation, which calls it, failed 90% of its requests. That is a
+#    broken "normal" period before any fault is switched on.
+#
+# 2. Load. At the demo's default of 5 users, checkout and payment see about 3
+#    requests a minute, far too few for any detector to judge a failure rate.
+#    100 simulated users give enough traffic to judge them (measured, see the
+#    README). Browser-driven users (headless Chrome) are switched off: with 100
+#    users the load generator used 1000% CPU and all of its 1.4 GiB memory,
+#    and they only add client-side spans, which Autopsy does not count.
+#
+# 3. Headroom for 100 users (measured 2026-11-30): checkout (20 MiB limit,
+#    GOMEMLIMIT=16MiB) used about 200% CPU and half of its requests failed;
+#    the collector ran at 350 of 400 MiB, and its memory limiter refuses data
+#    near 80%, which pushes errors back into the demo; flagd ran at 72 of
+#    75 MiB, and if it dies the failure switches stop working. Sizes below are
+#    what the Docker VM (8 GB) can carry; they are not a recommendation for
+#    production.
 services:
   product-catalog:
     environment:
@@ -17,3 +32,38 @@ services:
       resources:
         limits:
           memory: 80M
+  checkout:
+    environment:
+      - GOMEMLIMIT=96MiB
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+  shipping:
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+  currency:
+    deploy:
+      resources:
+        limits:
+          memory: 64M
+  flagd:
+    environment:
+      - GOMEMLIMIT=120MiB
+    deploy:
+      resources:
+        limits:
+          memory: 150M
+  otel-collector:
+    environment:
+      - GOMEMLIMIT=320MiB
+    deploy:
+      resources:
+        limits:
+          memory: 600M
+  load-generator:
+    environment:
+      - LOCUST_USERS=100
+      - LOCUST_BROWSER_TRAFFIC_ENABLED=false
