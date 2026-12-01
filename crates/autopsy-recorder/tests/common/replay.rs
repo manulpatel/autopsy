@@ -181,6 +181,19 @@ pub async fn tcp_post(
     head.push_str("\r\n");
     stream.write_all(head.as_bytes()).await?;
     stream.write_all(body).await?;
+    read_reply(stream).await
+}
+
+/// GET over a fresh TCP connection, for `/status`.
+pub async fn tcp_get(addr: &str, path: &str) -> std::io::Result<Reply> {
+    let mut stream = TcpStream::connect(addr).await?;
+    let head = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(head.as_bytes()).await?;
+    read_reply(stream).await
+}
+
+/// Read the whole answer (the server closes the connection) and split head and body.
+async fn read_reply(mut stream: TcpStream) -> std::io::Result<Reply> {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await?;
     let split = raw

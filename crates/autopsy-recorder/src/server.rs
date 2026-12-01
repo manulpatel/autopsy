@@ -330,14 +330,23 @@ pub async fn run_aggregator(
     }
 }
 
-/// Say so when an export leaves out spans from before the recording went live. Run only
-/// at export (it scans the stored buckets), never per batch.
+/// Say so when an export leaves out spans from before the recording went live, or
+/// derived deploys that do not fit. Run only at export (it scans the stored buckets),
+/// never per batch.
 fn report_left_out(aggregator: &Aggregator) {
     let left_out = aggregator.spans_before_live();
     if left_out > 0 {
         eprintln!(
             "note: {left_out} spans from before the recording went live (a slow exporter's late \
              spans) were left out of the bundle, so they do not stretch its start"
+        );
+    }
+    // Spec 08, DEP-5: recorded changes always win the room under the bundle's limit.
+    let dropped = aggregator.stats().deploys_dropped;
+    if dropped > 0 {
+        eprintln!(
+            "note: {dropped} deploys seen in service.version were left out of the bundle \
+             (the latest ones): the recorded changes already fill the 1000-change limit"
         );
     }
 }

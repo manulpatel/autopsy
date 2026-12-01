@@ -16,6 +16,9 @@ Contents: 1 What it does · 2 Fundamentals · 3 Flowcharts · 4 File map and why
 2. The recorder turns spans into **10-second statistics** per service and per
    call edge (how many requests, how many failed, how slow).
 3. You (or a script) POST **changes** to `/changes` (a flag flip, a deploy).
+   Deploys can also be found without anyone posting them: when a service's spans
+   start carrying a new `service.version`, the export adds a `deploy` change
+   (section 3.6).
 4. On Ctrl-C it writes one `.autopsy` file. `autopsy-recorder analyze` and the
    browser viewer read that file with the same Rust engine as before.
 
@@ -149,7 +152,8 @@ flowchart TD
     DU -- yes --> D3["drop: spans_duplicate"]
     DU -- no --> SV{"new service and<br/>64 already known?"}
     SV -- yes --> D4["drop: spans_service_cap"]
-    SV -- no --> IX["remember span -> service<br/>(cap 200 000, oldest out first)"]
+    SV -- no --> VR["has service.version (1 to 32 bytes)?<br/>keep its EARLIEST end time<br/>(16 versions per service, else versions_cap)"]
+    VR --> IX["remember span -> service<br/>(cap 200 000, oldest out first)"]
     IX --> WT["children waiting for THIS span?<br/>make their edges now"]
     WT --> KD{"SERVER or CONSUMER?"}
     KD -- no --> LO["spans_lookup_only += 1"]
@@ -211,6 +215,29 @@ flowchart TD
 Arrows point from "uses" to "is used". `aggregate.rs` imports `ExportError`
 from `export.rs` only because the error type lives with export; no file I/O
 happens in `aggregate.rs`.
+
+### 3.6 Deploys from `service.version` (spec 08, DEP)
+`service.version` is a *resource attribute*: a label the OpenTelemetry SDK puts
+once on everything a service instance sends, next to `service.name`. When it
+changes, the service was deployed.
+- `otlp.rs` reads it per `ResourceSpans`. A non-empty string of at most 32 bytes
+  becomes `Observation::version`; a longer one is ignored and counted in
+  `versions_too_long` (the span itself is kept).
+- `aggregate.rs` keeps `versions: service -> version -> earliest end time`.
+  Earliest, because a minimum does not depend on the order in which spans arrive:
+  a late span of the old version cannot look like a rollback.
+- `build_bundle` sorts each service's versions by (earliest time, version text).
+  The first is the version already running when the recording began, so it is no
+  change. Each later one becomes `dep-<n>`: `kind: deploy`, `source: trace_version`,
+  description `"<service>: <previous> -> <this>"`, numbered in (time, service,
+  version) order. They only fill the room left under the bundle's 1000 changes;
+  the latest ones are dropped first and `deploys_dropped` says how many.
+- `POST /changes` refuses ids starting with `dep-` and `source: trace_version`
+  with 400, so recorded and derived changes can never share an id.
+- The analysis ranks a derived deploy exactly like any other change on its
+  service: it never looks at `kind` or `source` when scoring.
+- Not detected: rollbacks (a version going back), and two versions that first
+  appear in the same second are ordered by their text, not by meaning.
 
 ## 4. File map: where each piece lives and why
 
@@ -280,6 +307,8 @@ listed at the end of [tasks.md](../.kiro/specs/05-otlp-receiver/tasks.md).
 | Orphans | 50 000 | oldest expires | `orphans_expired` |
 | Change events | 1 000 | `POST /changes` gets 409 | `rejected_bad_request` |
 | Exemplar trace ids | 3 per service and bucket | keep the smallest | none |
+| Versions per service (`service.version`) | 16 (x 64 services = 1024 entries of at most 32 bytes) | further versions ignored, spans still counted | `versions_cap` |
+| Derived deploy changes | the room left under 1000 changes | the latest are left out of the export | `deploys_dropped` (current value, not a running total) |
 
 Measured once (release build, the `complex` incident, 74 087 spans): resident
 memory 2.7 MB idle, 20.5 MB after. The design estimate was about 20 MB at demo
@@ -299,6 +328,9 @@ Property tests (proptest) in [aggregate.rs](../crates/autopsy-recorder/src/aggre
 | A5 | Exported count and errors per (service, bucket) equal the generator's tally | Lost or double-counted spans |
 | A6 | Exemplars are the 3 smallest error trace ids, any order | Order-dependent exemplars |
 | A7 | An edge exists exactly when a counted child's parent is in another service | Missing, extra or double edges |
+| P5 | Shuffling and re-batching spans that carry versions gives the same derived deploys (A1 also covers it: its spans now carry versions) | Arrival-order bugs |
+| P6 | Recorded plus derived changes never pass 1000; 128-byte names and any Unicode versions still export and decode | An export that fails after an hour of recording |
+| P7 | One version per service gives no deploy; the earliest version is never a change; every other version is one deploy at its earliest time | False deploys |
 
 Mutation checks done by hand (copy the file, break one thing, run, restore):
 1. Disabled the edge recording for resolved orphans: 4 tests failed (A1, A7 and two examples).

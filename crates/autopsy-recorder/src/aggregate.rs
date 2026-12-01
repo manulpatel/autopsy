@@ -11,7 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use autopsy_core::bundle::{
-    EdgeEntry, ExemplarEntry, SeriesEntry, Window, MAX_EXEMPLARS_PER_ENTRY, MAX_NAME_BYTES,
+    EdgeEntry, ExemplarEntry, SeriesEntry, Window, MAX_CHANGES, MAX_DESCRIPTION_BYTES,
+    MAX_EXEMPLARS_PER_ENTRY, MAX_NAME_BYTES,
 };
 use autopsy_core::{
     BucketTs, Bundle, ChangeEvent, ChangeId, ChangeKind, ChangeSource, EdgeKey, RedStats,
@@ -64,7 +65,18 @@ pub struct Observation {
     pub end_secs: i64,
     pub latency_us: u64,
     pub is_error: bool,
+    /// The resource attribute `service.version`, if the sender set one (spec 08, DEP-1).
+    /// A new version on a service's spans becomes a `deploy` change at export.
+    pub version: Option<String>,
 }
+
+/// Longest `service.version` that is remembered (spec 08, DEP-1).
+pub const MAX_VERSION_BYTES: usize = 32;
+
+/// The longest text `"<service>: <old> -> <new>"` can take is 128 + 2 + 32 + 4 + 32 = 198
+/// bytes. This line makes the build fail if someone raises a limit so that a derived
+/// deploy's description could pass the bundle's 200 bytes: that would make exports fail.
+const _: () = assert!(MAX_NAME_BYTES + 2 * MAX_VERSION_BYTES + 6 <= MAX_DESCRIPTION_BYTES);
 
 /// A span is identified by its trace id plus its span id.
 type SpanKey = ([u8; 16], [u8; 8]);
@@ -100,6 +112,17 @@ pub struct Stats {
     pub edges_late: u64,
     pub orphans_expired: u64,
     pub changes_recorded: u64,
+    /// Not a drop: the span was kept, but its `service.version` was over 32 bytes and
+    /// is ignored.
+    pub versions_too_long: u64,
+    /// Not a drop: the span was kept, but its service already has
+    /// `max_versions_per_service` versions, so this new one is ignored.
+    pub versions_cap: u64,
+    /// Deploys derived from versions that do not fit under the bundle's 1000 changes
+    /// RIGHT NOW, so an export made now leaves them out (the latest ones). A current
+    /// value, not a running total: a snapshot and the final export would otherwise
+    /// count the same deploy twice.
+    pub deploys_dropped: u64,
 }
 
 /// How full each structure is. Shown by `GET /status`, checked by property A4.
@@ -112,6 +135,8 @@ pub struct Sizes {
     pub span_index: usize,
     pub orphans: usize,
     pub changes: usize,
+    /// (service, version) pairs remembered, over all services.
+    pub versions: usize,
 }
 
 /// A copy of the numbers, cheap enough to publish after every batch.
@@ -187,9 +212,25 @@ pub struct Aggregator {
     orphans_by_parent: HashMap<SpanKey, Vec<u64>>,
     next_orphan: u64,
     changes: Vec<ChangeEvent>,
+    /// service -> version -> EARLIEST end time (Unix secs) of a span with that version.
+    /// A minimum does not depend on arrival order, so the deploys derived from it at
+    /// export do not either (property P5). Cap: `max_versions_per_service` per
+    /// service, and services are capped too, so at most 16 x 64 = 1024 entries.
+    /// Never evicted: a deploy before the retained window can still be the cause.
+    versions: BTreeMap<ServiceId, BTreeMap<String, i64>>,
     /// Bucket of the newest accepted span. Retention is measured from here.
     newest: Option<BucketTs>,
     stats: Stats,
+}
+
+/// A deploy seen in the versions map, before it gets an id: `service` went from
+/// `from` to `to`, first seen at `at`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DerivedDeploy<'a> {
+    at: i64,
+    service: &'a ServiceId,
+    from: &'a str,
+    to: &'a str,
 }
 
 impl Aggregator {
@@ -207,6 +248,7 @@ impl Aggregator {
             orphans_by_parent: HashMap::new(),
             next_orphan: 0,
             changes: Vec::new(),
+            versions: BTreeMap::new(),
             newest: None,
             stats: Stats::default(),
         }
@@ -227,6 +269,7 @@ impl Aggregator {
                 span_index: self.index.len(),
                 orphans: self.orphans.len(),
                 changes: self.changes.len(),
+                versions: self.versions.values().map(BTreeMap::len).sum(),
             },
         }
     }
@@ -239,6 +282,7 @@ impl Aggregator {
         self.stats.spans_bad_ids += counts.spans_bad_ids;
         self.stats.spans_name_too_long += counts.spans_name_too_long;
         self.stats.spans_bad_times += counts.spans_bad_times;
+        self.stats.versions_too_long += counts.versions_too_long;
     }
 
     /// Take in one batch. `now_secs` is the arrival time chosen by the caller.
@@ -246,6 +290,8 @@ impl Aggregator {
         for span in spans {
             self.ingest_one(now_secs, span);
         }
+        // Once per batch, not per span: it walks the (at most 64) services.
+        self.refresh_deploys_dropped();
     }
 
     fn ingest_one(&mut self, now_secs: i64, span: Observation) {
@@ -275,6 +321,11 @@ impl Aggregator {
                 return;
             }
             self.services.insert(span.service.clone());
+        }
+        // 3b. The version, from ANY accepted span, whatever its kind: a CLIENT span
+        // proves just as well that this version is running.
+        if let Some(version) = span.version.as_deref() {
+            self.note_version(&span.service, version, span.end_secs);
         }
         // 4. Remember the span, then connect children that were waiting for it.
         self.remember(key, span.service.clone());
@@ -462,6 +513,114 @@ impl Aggregator {
         drop_old(&mut self.exemplars, |k| k.0.secs() < cutoff);
     }
 
+    // ----- versions and the deploys derived from them (spec 08, DEP) -----
+
+    /// Remember that `service` ran `version` at `end_secs` (keep the earliest time).
+    fn note_version(&mut self, service: &ServiceId, version: &str, end_secs: i64) {
+        // The converter already checks this; checking again keeps the description
+        // bound (see `MAX_VERSION_BYTES`) true for any `Observation`, as in step 0.
+        if version.is_empty() {
+            return;
+        }
+        if version.len() > MAX_VERSION_BYTES {
+            self.stats.versions_too_long += 1;
+            return;
+        }
+        let known = self.versions.entry(service.clone()).or_default();
+        if let Some(earliest) = known.get_mut(version) {
+            // The minimum: a late span of an old version cannot move it forward, so
+            // the result does not depend on which span arrived first.
+            *earliest = (*earliest).min(end_secs);
+            return;
+        }
+        if known.len() >= self.limits.max_versions_per_service {
+            self.stats.versions_cap += 1;
+            return;
+        }
+        known.insert(version.to_owned(), end_secs);
+    }
+
+    /// Every deploy the versions map shows, sorted by (time, service, new version).
+    ///
+    /// Per service, the versions are put in order of (earliest time, version text). The
+    /// first one is the version the service was already running when the recording
+    /// began, so it is NOT a change (property P7). Each later one is a deploy from the
+    /// version before it. The text breaks ties of the same second, so the order is fixed.
+    fn derived_deploys(&self) -> Vec<DerivedDeploy<'_>> {
+        let mut deploys = Vec::new();
+        // BTreeMap: services come out sorted, never in hash order.
+        for (service, versions) in &self.versions {
+            let mut ordered: Vec<(i64, &str)> = Vec::new();
+            for (version, earliest) in versions {
+                ordered.push((*earliest, version.as_str()));
+            }
+            ordered.sort();
+            for pair in ordered.windows(2) {
+                let (_, from) = pair[0];
+                let (at, to) = pair[1];
+                deploys.push(DerivedDeploy {
+                    at,
+                    service,
+                    from,
+                    to,
+                });
+            }
+        }
+        deploys.sort_by(|a, b| (a.at, a.service, a.to).cmp(&(b.at, b.service, b.to)));
+        deploys
+    }
+
+    /// How many derived deploys the bundle has room for: recorded changes always win.
+    fn deploy_room(&self) -> usize {
+        MAX_CHANGES.saturating_sub(self.changes.len())
+    }
+
+    /// Keep `Stats::deploys_dropped` current. Called after every change to the versions
+    /// map or the change list. Needs only counts, not the sorted list: a service with
+    /// n versions gives n - 1 deploys.
+    fn refresh_deploys_dropped(&mut self) {
+        let mut derived: usize = 0;
+        for versions in self.versions.values() {
+            derived += versions.len().saturating_sub(1);
+        }
+        let dropped = derived.saturating_sub(self.deploy_room());
+        self.stats.deploys_dropped = u64::try_from(dropped).unwrap_or(u64::MAX);
+    }
+
+    /// The derived deploys as change events: `dep-1`, `dep-2`, ... in (time, service,
+    /// version) order, only as many as fit (spec 08, DEP-3 and DEP-5). The ones left out
+    /// are the LATEST, because the list is cut at the end.
+    ///
+    /// Every event here passes `ChangeEvent::validate`: the service name is at most 128
+    /// bytes (checked at ingest), both versions at most 32 (checked in `note_version`),
+    /// so the description fits (the `const` assertion), and the `dep-` ids cannot clash
+    /// with a recorded change because `add_change` refuses them.
+    fn deploy_changes(&self) -> Vec<ChangeEvent> {
+        let mut changes = Vec::new();
+        for (index, deploy) in self
+            .derived_deploys()
+            .into_iter()
+            .take(self.deploy_room())
+            .enumerate()
+        {
+            changes.push(ChangeEvent {
+                id: ChangeId::new(format!("{RESERVED_ID_PREFIX}{}", index + 1)),
+                at_unix_secs: deploy.at,
+                services: vec![deploy.service.clone()],
+                kind: ChangeKind::Deploy,
+                description: format!(
+                    "{}: {} -> {}",
+                    deploy.service.as_str(),
+                    deploy.from,
+                    deploy.to
+                ),
+                reverts: None,
+                source: Some(ChangeSource::TraceVersion),
+            });
+        }
+        changes
+    }
+
     // ----- changes -----
 
     /// Record one change event, checking the same rules as `Bundle::new`.
@@ -511,6 +670,8 @@ impl Aggregator {
         self.check_revert(&change)?;
         self.changes.push(change.clone());
         self.stats.changes_recorded += 1;
+        // One more recorded change is one less place for a derived deploy.
+        self.refresh_deploys_dropped();
         Ok(change)
     }
 
@@ -611,11 +772,18 @@ impl Aggregator {
             u128::from(spans) * 2 >= u128::from(median)
                 && (!presence_matters || present * 2 >= max_present)
         };
-        let start_index = (0..ordered.len()).find(|&index| {
+        let found = (0..ordered.len()).find(|&index| {
             ordered
                 .get(index..index + LIVE_RUN)
                 .is_some_and(|run| run.iter().all(|(_, n, p)| is_live(*n, *p)))
-        })?;
+        });
+        // No live run at all (bursty traffic such as 5, 0, 5, 0, ... spans per bucket):
+        // keep everything, as the doc comment says. A `?` here used to return `None`,
+        // which `build_bundle` turned into "nothing recorded" although spans were there
+        // (found 2026-12-02 by property P6).
+        let Some(start_index) = found else {
+            return Some(first);
+        };
         if start_index == 0 {
             return Some(first);
         }
@@ -647,7 +815,9 @@ impl Aggregator {
     /// Build the bundle: whole COMPLETE buckets, from the oldest retained one
     /// up to (not including) the bucket of the newest span, which is still
     /// filling. Changes are all exported, even older than the window: a deploy
-    /// just before the window can be the cause of what happens inside it.
+    /// just before the window can be the cause of what happens inside it. The
+    /// deploys derived from `service.version` are added in the room left under
+    /// the 1000-change limit, so they can never make the export fail.
     pub fn build_bundle(&self) -> Result<Bundle, ExportError> {
         let end = self.newest.ok_or(ExportError::NothingRecorded)?;
         let start = self.live_start(end).ok_or(ExportError::NothingRecorded)?;
@@ -689,13 +859,13 @@ impl Aggregator {
                 error_traces,
             });
         }
-        let bundle = Bundle::new(
-            Window { start, end },
-            series,
-            edges,
-            self.changes.clone(),
-            exemplars,
-        )?;
+        // Recorded changes, then the deploys derived from versions in the room left.
+        // Built here, at export, and not when a new version's first span arrives: by
+        // now every earliest time has seen all the spans (see `versions`).
+        let mut changes = self.changes.clone();
+        changes.extend(self.deploy_changes());
+        // `Bundle::new` sorts all changes by (time, id).
+        let bundle = Bundle::new(Window { start, end }, series, edges, changes, exemplars)?;
         Ok(bundle)
     }
 }
@@ -747,6 +917,7 @@ mod tests {
             end_secs: end,
             latency_us: 1_000,
             is_error: false,
+            version: None,
         }
     }
 
@@ -1060,6 +1231,20 @@ mod tests {
         }
         agg.ingest(T0 + 60 * 10, spans);
         let bundle = agg.build_bundle().expect("bundle");
+        assert_eq!(bundle.window().start.secs(), T0);
+        assert_eq!(agg.spans_before_live(), 0);
+    }
+
+    /// Bursty traffic with no three live buckets in a row (5, 0, 5, 0, ...) has no live
+    /// start at all. It used to export nothing ("no complete bucket") although every
+    /// burst was recorded; it must keep everything (found by property P6, 2026-12-02).
+    #[test]
+    fn bursty_traffic_without_a_live_run_is_kept_whole_not_lost() {
+        let mut agg = Aggregator::new(Limits::default());
+        let every_other: Vec<i64> = (0..12).filter(|b| b % 2 == 0).collect();
+        agg.ingest(T0 + 13 * 10, spans_in(0, &every_other, 5, 1_000_000));
+        agg.ingest(T0 + 13 * 10, spans_in(0, &[12], 5, 2_000_000));
+        let bundle = agg.build_bundle().expect("the bursts are a recording");
         assert_eq!(bundle.window().start.secs(), T0);
         assert_eq!(agg.spans_before_live(), 0);
     }
@@ -1384,6 +1569,317 @@ mod tests {
         assert!(typo.is_err());
     }
 
+    // ----- deploys from service.version (spec 08, DEP) -----
+
+    /// A SERVER span of `svc<service>` with its own trace id, carrying `version`.
+    fn versioned(service: usize, span: u8, end: i64, version: &str) -> Observation {
+        let mut o = obs(service, Kind::Server, span, None, end);
+        o.trace_id = [span; 16];
+        o.version = Some(version.to_owned());
+        o
+    }
+
+    /// A span with no version in a later bucket, so the buckets before it are complete.
+    fn closing_tick(end: i64) -> Observation {
+        let mut o = obs(0, Kind::Server, 250, None, end);
+        o.trace_id = [250; 16];
+        o
+    }
+
+    fn derived(agg: &Aggregator) -> Vec<ChangeEvent> {
+        agg.build_bundle()
+            .expect("bundle")
+            .changes()
+            .iter()
+            .filter(|c| c.source == Some(ChangeSource::TraceVersion))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn a_new_version_becomes_one_deploy_at_its_earliest_end_time() {
+        let mut agg = Aggregator::new(Limits::default());
+        // The 1.1.0 span that ended FIRST (T0 + 31) arrives last.
+        agg.ingest(
+            NOW,
+            vec![
+                versioned(0, 1, T0 + 2, "1.0.0"),
+                versioned(0, 2, T0 + 38, "1.1.0"),
+                versioned(0, 3, T0 + 35, "1.1.0"),
+            ],
+        );
+        agg.ingest(NOW, vec![versioned(0, 4, T0 + 31, "1.1.0")]);
+        agg.ingest(NOW, vec![closing_tick(T0 + 55)]);
+        let deploys = derived(&agg);
+        assert_eq!(
+            deploys,
+            vec![ChangeEvent {
+                id: ChangeId::new("dep-1"),
+                at_unix_secs: T0 + 31,
+                services: vec![svc(0)],
+                kind: ChangeKind::Deploy,
+                description: "svc0: 1.0.0 -> 1.1.0".to_owned(),
+                reverts: None,
+                source: Some(ChangeSource::TraceVersion),
+            }]
+        );
+        assert_eq!(agg.snapshot().sizes.versions, 2);
+    }
+
+    #[test]
+    fn one_version_per_service_gives_no_deploy() {
+        let mut agg = Aggregator::new(Limits::default());
+        agg.ingest(
+            NOW,
+            vec![
+                versioned(0, 1, T0 + 2, "1.0.0"),
+                versioned(0, 2, T0 + 12, "1.0.0"),
+                versioned(1, 3, T0 + 5, "7.3"),
+                closing_tick(T0 + 25),
+            ],
+        );
+        assert!(derived(&agg).is_empty());
+    }
+
+    #[test]
+    fn a_late_span_of_the_old_version_is_not_a_rollback() {
+        // During a rolling deploy both versions run for a while, and spans arrive late.
+        // The old version's EARLIEST time stays the earliest, so nothing new appears.
+        let mut agg = Aggregator::new(Limits::default());
+        agg.ingest(
+            NOW,
+            vec![
+                versioned(0, 1, T0 + 2, "1.0.0"),
+                versioned(0, 2, T0 + 20, "1.1.0"),
+            ],
+        );
+        agg.ingest(NOW, vec![versioned(0, 3, T0 + 40, "1.0.0")]);
+        agg.ingest(NOW, vec![closing_tick(T0 + 55)]);
+        let deploys = derived(&agg);
+        assert_eq!(deploys.len(), 1);
+        assert_eq!(deploys[0].description, "svc0: 1.0.0 -> 1.1.0");
+        assert_eq!(deploys[0].at_unix_secs, T0 + 20);
+    }
+
+    #[test]
+    fn deploys_are_numbered_in_time_order_across_services() {
+        let mut agg = Aggregator::new(Limits::default());
+        agg.ingest(
+            NOW,
+            vec![
+                versioned(0, 1, T0 + 1, "1.0"),
+                versioned(0, 2, T0 + 35, "1.2"),
+                versioned(0, 3, T0 + 25, "1.1"),
+                versioned(1, 4, T0 + 1, "2.0"),
+                versioned(1, 5, T0 + 15, "2.1"),
+                closing_tick(T0 + 55),
+            ],
+        );
+        let got: Vec<(String, i64, String)> = derived(&agg)
+            .into_iter()
+            .map(|c| (c.id.as_str().to_owned(), c.at_unix_secs, c.description))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("dep-1".to_owned(), T0 + 15, "svc1: 2.0 -> 2.1".to_owned()),
+                ("dep-2".to_owned(), T0 + 25, "svc0: 1.0 -> 1.1".to_owned()),
+                ("dep-3".to_owned(), T0 + 35, "svc0: 1.1 -> 1.2".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_versions_first_seen_in_the_same_second_are_ordered_by_their_text() {
+        let mut agg = Aggregator::new(Limits::default());
+        agg.ingest(
+            NOW,
+            vec![
+                versioned(0, 1, T0 + 5, "b"),
+                versioned(0, 2, T0 + 5, "a"),
+                closing_tick(T0 + 25),
+            ],
+        );
+        let deploys = derived(&agg);
+        assert_eq!(deploys.len(), 1);
+        assert_eq!(deploys[0].description, "svc0: a -> b");
+    }
+
+    #[test]
+    fn the_version_cap_ignores_further_versions_but_keeps_their_spans() {
+        let limits = Limits {
+            max_versions_per_service: 2,
+            ..Limits::default()
+        };
+        let mut agg = Aggregator::new(limits);
+        agg.ingest(
+            NOW,
+            vec![
+                versioned(0, 1, T0 + 1, "v1"),
+                versioned(0, 2, T0 + 2, "v2"),
+                versioned(0, 3, T0 + 3, "v3"),
+                versioned(0, 4, T0 + 4, "v3"),
+                // A known version still updates its earliest time when the map is full.
+                versioned(0, 5, T0 + 1, "v2"),
+                closing_tick(T0 + 25),
+            ],
+        );
+        assert_eq!(agg.stats().versions_cap, 2);
+        assert_eq!(agg.stats().spans_counted, 6);
+        assert_eq!(agg.snapshot().sizes.versions, 2);
+        let deploys = derived(&agg);
+        assert_eq!(deploys.len(), 1);
+        // v1 and v2 now share T0 + 1, so the text decides: v1 first.
+        assert_eq!(deploys[0].description, "svc0: v1 -> v2");
+        assert_eq!(deploys[0].at_unix_secs, T0 + 1);
+    }
+
+    #[test]
+    fn an_overlong_version_is_ignored_and_counted_and_the_span_still_counts() {
+        let mut agg = Aggregator::new(Limits::default());
+        let long = "x".repeat(MAX_VERSION_BYTES + 1);
+        agg.ingest(
+            NOW,
+            vec![
+                versioned(0, 1, T0 + 1, "1.0"),
+                versioned(0, 2, T0 + 5, &long),
+                versioned(0, 3, T0 + 6, ""),
+                closing_tick(T0 + 25),
+            ],
+        );
+        assert_eq!(agg.stats().versions_too_long, 1);
+        assert_eq!(agg.stats().spans_counted, 4);
+        assert!(derived(&agg).is_empty());
+    }
+
+    #[test]
+    fn a_span_dropped_for_another_reason_leaves_no_version() {
+        let limits = Limits {
+            max_services: 1,
+            ..Limits::default()
+        };
+        let mut agg = Aggregator::new(limits);
+        let duplicate = versioned(0, 1, T0 + 1, "1.0");
+        agg.ingest(
+            NOW,
+            vec![
+                duplicate.clone(),
+                // Same ids: a retried batch. Its version must not count as a new one.
+                Observation {
+                    version: Some("9.9".to_owned()),
+                    ..duplicate
+                },
+                // Over the service cap.
+                versioned(1, 2, T0 + 2, "2.0"),
+                // From the future.
+                versioned(0, 3, NOW + 3_600, "3.0"),
+                closing_tick(T0 + 25),
+            ],
+        );
+        assert_eq!(agg.snapshot().sizes.versions, 1);
+        assert!(derived(&agg).is_empty());
+    }
+
+    #[test]
+    fn dep_ids_and_the_trace_version_source_are_reserved() {
+        let mut agg = Aggregator::new(Limits::default());
+        assert_eq!(
+            agg.add_change(NOW, draft(Some("dep-1"), None, None)),
+            Err(ChangeError::Reserved)
+        );
+        let mut claimed = draft(None, None, None);
+        claimed.source = Some(ChangeSource::TraceVersion);
+        assert_eq!(agg.add_change(NOW, claimed), Err(ChangeError::Reserved));
+        // Only the exact prefix is reserved.
+        assert!(agg
+            .add_change(NOW, draft(Some("deploy-1"), None, None))
+            .is_ok());
+        assert_eq!(agg.stats().changes_recorded, 1);
+    }
+
+    /// `n` recorded changes with ids `c-0`, `c-1`, ...
+    fn with_recorded_changes(agg: &mut Aggregator, n: usize) {
+        for i in 0..n {
+            agg.add_change(NOW, draft(Some(&format!("c-{i}")), Some(T0), None))
+                .expect("room for it");
+        }
+    }
+
+    /// Three deploys of svc0 at T0 + 10, + 20, + 30, and a closing span.
+    fn three_deploys() -> Vec<Observation> {
+        vec![
+            versioned(0, 1, T0 + 1, "v0"),
+            versioned(0, 2, T0 + 10, "v1"),
+            versioned(0, 3, T0 + 20, "v2"),
+            versioned(0, 4, T0 + 30, "v3"),
+            closing_tick(T0 + 45),
+        ]
+    }
+
+    #[test]
+    fn derived_deploys_only_fill_the_room_under_1000_changes_and_the_latest_go_first() {
+        let mut agg = Aggregator::new(Limits::default());
+        with_recorded_changes(&mut agg, MAX_CHANGES - 1);
+        agg.ingest(NOW, three_deploys());
+        let bundle = agg
+            .build_bundle()
+            .expect("the export never fails because of deploys");
+        assert_eq!(bundle.changes().len(), MAX_CHANGES);
+        let deploys = derived(&agg);
+        assert_eq!(deploys.len(), 1);
+        assert_eq!(deploys[0].id.as_str(), "dep-1");
+        assert_eq!(deploys[0].at_unix_secs, T0 + 10, "the earliest one is kept");
+        assert_eq!(agg.stats().deploys_dropped, 2);
+    }
+
+    #[test]
+    fn with_1000_recorded_changes_every_deploy_is_dropped_and_the_export_still_works() {
+        let mut agg = Aggregator::new(Limits::default());
+        agg.ingest(NOW, three_deploys());
+        assert_eq!(agg.stats().deploys_dropped, 0);
+        // The count follows the change list too, not only the spans.
+        with_recorded_changes(&mut agg, MAX_CHANGES);
+        assert_eq!(agg.stats().deploys_dropped, 3);
+        let bundle = agg.build_bundle().expect("export");
+        assert_eq!(bundle.changes().len(), MAX_CHANGES);
+        assert!(derived(&agg).is_empty());
+        // Building a bundle changes no statistic (a snapshot is a read).
+        let before = agg.snapshot();
+        let _ = agg.build_bundle();
+        assert_eq!(agg.snapshot(), before);
+    }
+
+    #[test]
+    fn a_derived_deploy_is_ranked_like_any_other_change_on_its_service() {
+        // 10 healthy buckets of v1, then v2 arrives and half of its requests fail.
+        let mut agg = Aggregator::new(Limits::default());
+        let mut spans = Vec::new();
+        let mut id: u32 = 1;
+        for bucket in 0..30_i64 {
+            for k in 0..20_i64 {
+                let (version, is_error) = if bucket < 15 {
+                    ("v1", false)
+                } else {
+                    ("v2", k % 2 == 0)
+                };
+                let mut o = obs(0, Kind::Server, 0, None, T0 + bucket * 10 + k % 10);
+                o.trace_id = id.to_be_bytes().repeat(4).try_into().expect("16 bytes");
+                o.span_id = u64::from(id).to_be_bytes();
+                o.is_error = is_error;
+                o.version = Some(version.to_owned());
+                spans.push(o);
+                id += 1;
+            }
+        }
+        spans.push(closing_tick(T0 + 305));
+        agg.ingest(T0 + 310, spans);
+        let report = autopsy_core::analyze(&agg.build_bundle().expect("bundle"), &[]);
+        let top = report.ranking.first().expect("a suspect");
+        assert_eq!(top.change.as_str(), "dep-1");
+        assert_eq!(top.kind, ChangeKind::Deploy);
+        assert_eq!(top.service, svc(0));
+    }
+
     // ----- properties -----
 
     /// One generated span before it gets ids: the model the properties check against.
@@ -1394,6 +1890,9 @@ mod tests {
         parents: Vec<Option<usize>>,
     }
 
+    /// The versions the generated spans may carry.
+    const VERSIONS: [&str; 3] = ["1.0.0", "1.1.0", "2.0.0"];
+
     fn model_strategy() -> impl Strategy<Value = Model> {
         let one = (
             0_usize..3,
@@ -1403,11 +1902,13 @@ mod tests {
             0_i64..60,
             0_u64..5_000_000,
             any::<bool>(),
+            // Most spans carry one of three versions, some none (spec 08, DEP).
+            proptest::option::of(0_usize..VERSIONS.len()),
         );
         vec(one, 1..120).prop_map(|rows| {
             let mut obs: Vec<Observation> = Vec::new();
             let mut parents = Vec::new();
-            for (i, (service, kind, trace, parent, offset, latency_us, is_error)) in
+            for (i, (service, kind, trace, parent, offset, latency_us, is_error, version)) in
                 rows.into_iter().enumerate()
             {
                 // A parent is always an EARLIER span of the list, so there are no
@@ -1436,6 +1937,7 @@ mod tests {
                     end_secs: T0 + offset,
                     latency_us,
                     is_error,
+                    version: version.map(|v| VERSIONS[v].to_owned()),
                 });
                 parents.push(parent_index);
             }
@@ -1559,6 +2061,7 @@ mod tests {
                     end_secs: end,
                     latency_us: u64::MAX,
                     is_error,
+                    version: None,
                 })
                 .collect();
             let agg = run_in_chunks(spans, 9, Limits::default());
@@ -1690,6 +2193,131 @@ mod tests {
                     .collect();
                 prop_assert_eq!(got, wanted);
             }
+        }
+    }
+
+    // ----- properties of the derived deploys (spec 08, P5 to P7) -----
+
+    proptest! {
+        // P5: shuffling and re-batching spans that carry versions gives the same
+        // derived deploys (A1 checks the whole bundle; this checks the list itself,
+        // which also works when there is nothing to export yet).
+        #[test]
+        fn p5_order_and_batching_do_not_change_the_deploys(
+            model in model_strategy(),
+            seed in any::<u64>(),
+            chunk in 1_usize..20,
+        ) {
+            let in_order = run_in_chunks(model.obs.clone(), 1_000, Limits::default());
+            let mixed = run_in_chunks(shuffled(model.obs, seed), chunk, Limits::default());
+            prop_assert_eq!(in_order.deploy_changes(), mixed.deploy_changes());
+            prop_assert_eq!(in_order.stats().deploys_dropped, mixed.stats().deploys_dropped);
+        }
+
+        // P7: a service with one version gives no deploy, its earliest version is never
+        // a change, and every other version is exactly one deploy at the earliest end
+        // time of its spans, from the version just before it.
+        #[test]
+        fn p7_only_later_versions_are_deploys(model in model_strategy(), seed in any::<u64>()) {
+            // The oracle, straight from the generated spans (all in range, no cap hit).
+            let mut earliest: BTreeMap<ServiceId, BTreeMap<String, i64>> = BTreeMap::new();
+            for s in &model.obs {
+                if let Some(v) = &s.version {
+                    let slot = earliest
+                        .entry(s.service.clone())
+                        .or_default()
+                        .entry(v.clone())
+                        .or_insert(s.end_secs);
+                    *slot = (*slot).min(s.end_secs);
+                }
+            }
+            let agg = run_in_chunks(shuffled(model.obs, seed), 7, Limits::default());
+            let deploys = agg.deploy_changes();
+            let mut expected_count = 0;
+            for (service, versions) in &earliest {
+                let mut ordered: Vec<(i64, &String)> =
+                    versions.iter().map(|(v, t)| (*t, v)).collect();
+                ordered.sort();
+                let mine: Vec<&ChangeEvent> =
+                    deploys.iter().filter(|c| c.services == vec![service.clone()]).collect();
+                prop_assert_eq!(mine.len(), ordered.len().saturating_sub(1));
+                expected_count += mine.len();
+                if let Some((_, first)) = ordered.first() {
+                    let arrow = format!("-> {first}");
+                    let first_is_a_change = mine.iter().any(|c| c.description.ends_with(&arrow));
+                    prop_assert!(!first_is_a_change);
+                }
+                for pair in ordered.windows(2) {
+                    let text = format!("{}: {} -> {}", service.as_str(), pair[0].1, pair[1].1);
+                    let found = mine
+                        .iter()
+                        .find(|c| c.description == text)
+                        .map(|c| c.at_unix_secs);
+                    prop_assert_eq!(found, Some(pair[1].0));
+                }
+            }
+            prop_assert_eq!(deploys.len(), expected_count);
+            // Numbered dep-1, dep-2, ... in time order.
+            for (i, c) in deploys.iter().enumerate() {
+                prop_assert_eq!(c.id.as_str(), format!("dep-{}", i + 1));
+                prop_assert_eq!(c.kind, ChangeKind::Deploy);
+                prop_assert_eq!(c.source, Some(ChangeSource::TraceVersion));
+            }
+            let in_time_order = deploys.windows(2).all(|w| w[0].at_unix_secs <= w[1].at_unix_secs);
+            prop_assert!(in_time_order);
+        }
+    }
+
+    proptest! {
+        // Each case records up to 1000 changes, so fewer cases keep the run short.
+        #![proptest_config(ProptestConfig::with_cases(24))]
+
+        // P6: recorded plus derived changes never pass 1000, and hostile versions and
+        // names never make the export fail. One name is exactly at the 128-byte limit
+        // and versions are any Unicode text (the limit is in bytes, not characters).
+        #[test]
+        fn p6_derived_deploys_never_break_the_export(
+            recorded in 985_usize..=1_000,
+            rows in vec((0_usize..3, "\\PC{0,40}", 0_i64..60), 1..80),
+        ) {
+            let mut agg = Aggregator::new(Limits::default());
+            with_recorded_changes(&mut agg, recorded);
+            let mut spans: Vec<Observation> = Vec::new();
+            for (i, (name, version, offset)) in rows.into_iter().enumerate() {
+                let id = u32::try_from(i).unwrap_or(0) + 1;
+                // Three services, so each gets many versions.
+                let name_len = [1_usize, 64, MAX_NAME_BYTES][name];
+                let mut o = obs(0, Kind::Server, 0, None, T0 + offset);
+                o.service = ServiceId::new("s".repeat(name_len));
+                o.trace_id = id.to_be_bytes().repeat(4).try_into().expect("16 bytes");
+                o.span_id = u64::from(id).to_be_bytes();
+                o.version = Some(version);
+                spans.push(o);
+            }
+            spans.push(closing_tick(T0 + 75));
+            agg.ingest(NOW, spans);
+            let bundle = agg
+                .build_bundle()
+                .map_err(|e| TestCaseError::fail(format!("export failed: {e}")))?;
+            prop_assert!(bundle.changes().len() <= MAX_CHANGES);
+            let derived_now = bundle
+                .changes()
+                .iter()
+                .filter(|c| c.source == Some(ChangeSource::TraceVersion))
+                .count();
+            let all_derived: usize = agg
+                .versions
+                .values()
+                .map(|v| v.len().saturating_sub(1))
+                .sum();
+            prop_assert_eq!(derived_now, all_derived.min(MAX_CHANGES - recorded));
+            prop_assert_eq!(
+                agg.stats().deploys_dropped,
+                u64::try_from(all_derived - derived_now).unwrap_or(u64::MAX)
+            );
+            // Our own file reads back (full validation).
+            let bytes = bundle.encode().map_err(|e| TestCaseError::fail(e.to_string()))?;
+            prop_assert!(Bundle::decode(&bytes).is_ok());
         }
     }
 }

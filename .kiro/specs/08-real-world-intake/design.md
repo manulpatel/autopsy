@@ -268,3 +268,26 @@ Chosen for a tool a team could actually run, not for the demo alone.
 - The real `service.name` values, for `flag-services.json`.
 - `service.version` can be changed for one service with a restart (for the
   harmless-deploy run in R5); the exact command will be found then.
+
+## Implementation notes for R11 (2026-12-02)
+Built as specified (DEP 1 to 6, P5 to P7, the bounds rows). Rollbacks (D-Q1) are
+not built: they are first in the cut order. Where the text left a choice:
+- **`deploys_dropped` is a current value, not a running total.** It says how many
+  derived deploys an export made now would leave out. A total bumped at every
+  export would count the same deploy again at each snapshot. It is refreshed after
+  each span batch and each recorded change, from counts only (n versions give
+  n - 1 deploys), so `build_bundle` still takes `&self` and a snapshot changes
+  nothing.
+- **Any accepted span gives its version, whatever its kind.** A CLIENT or
+  INTERNAL span proves the version runs as well as a SERVER span. Spans dropped
+  before the service slot (out of range, duplicate, service cap) give none.
+- **`versions_too_long` is counted per kept span**, like the other converter
+  counters, so it says how much traffic lost its version. The aggregator checks
+  the 32-byte limit again, so any `Observation` keeps the description under 200
+  bytes; a `const` assertion fails the build if the limits are ever raised so far
+  that it would not.
+- **The room is `MAX_CHANGES` (1000) minus the recorded changes**, the bundle's
+  limit, as DEP-5 says, not `Limits::max_changes`.
+- **Found by P6 while building:** `live_start` returned `None` when no three live
+  buckets in a row existed, so bursty traffic exported "nothing recorded". It now
+  keeps everything, as its doc comment always said.

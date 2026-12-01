@@ -61,6 +61,30 @@ pub fn request(service: &str, spans: Vec<Span>) -> ExportTraceServiceRequest {
     }
 }
 
+/// Like `request`, with the resource attribute `service.version` set too, the way an
+/// OpenTelemetry SDK sends it when `OTEL_RESOURCE_ATTRIBUTES=service.version=...` is set.
+pub fn versioned_request(
+    service: &str,
+    version: &str,
+    spans: Vec<Span>,
+) -> ExportTraceServiceRequest {
+    let mut built = request(service, spans);
+    if let Some(resource) = built
+        .resource_spans
+        .first_mut()
+        .and_then(|r| r.resource.as_mut())
+    {
+        resource.attributes.push(KeyValue {
+            key: "service.version".to_owned(),
+            value: Some(AnyValue {
+                value: Some(Value::StringValue(version.to_owned())),
+            }),
+            ..Default::default()
+        });
+    }
+    built
+}
+
 pub fn encode(request: &ExportTraceServiceRequest) -> Vec<u8> {
     request.encode_to_vec()
 }

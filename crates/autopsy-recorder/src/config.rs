@@ -34,6 +34,11 @@ pub struct Limits {
     pub max_orphans: usize,
     /// Change events kept. Equal to the bundle limit.
     pub max_changes: usize,
+    /// Distinct `service.version` values remembered per service (spec 08, DEP-2).
+    /// With 64 services that is at most 1024 entries of at most 32 bytes each.
+    /// Further versions are ignored and counted in `versions_cap`; 0 turns deploy
+    /// detection off.
+    pub max_versions_per_service: usize,
     /// A span ending more than this many seconds after its arrival is dropped.
     pub future_slack_secs: i64,
 }
@@ -51,6 +56,7 @@ impl Default for Limits {
             max_span_index: 200_000,
             max_orphans: 50_000,
             max_changes: MAX_CHANGES,
+            max_versions_per_service: 16,
             future_slack_secs: 60,
         }
     }

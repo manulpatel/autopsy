@@ -17,7 +17,7 @@ engine, running in your browser as WebAssembly, check every claim.
 - **More claim kinds**: `fault_site`, `site_cause`, `step_rise` and `recovered_after_revert`, checked the same way as the older ones.
 - **Fake-incident generator** with a known cause and decoys, used to test the engine. Scenarios: `single`, `two-sites`, `stepwise`, `shared-change`, `reverted-full`, `reverted-partial`, `complex`.
 - `autopsy-recorder analyze` command-line tool.
-- **Recorder** (`autopsy-recorder record`): an OTLP/HTTP receiver with a bounded queue (a full queue answers 503 with `Retry-After`), an aggregator that builds 10-second RED statistics per service and call edge, `POST /changes` for flag flips and deploys, `GET /status`, and a Ctrl-C export to a `.autopsy` file. Tested with property tests and an end-to-end replay of synthetic incidents over a real socket. How it works, with flowcharts: `docs/RECEIVER.md`.
+- **Recorder** (`autopsy-recorder record`): an OTLP/HTTP receiver with a bounded queue (a full queue answers 503 with `Retry-After`), an aggregator that builds 10-second RED statistics per service and call edge, `POST /changes` for flag flips and deploys, deploys detected on its own from a new `service.version` on a service's spans (set it in your OpenTelemetry SDK, for example `OTEL_RESOURCE_ATTRIBUTES=service.version=1.4.2`; each new version becomes a `deploy` change `dep-<n>` at the moment its first span ended), `GET /status`, and a Ctrl-C export to a `.autopsy` file. Tested with property tests and an end-to-end replay of synthetic incidents over a real socket. How it works, with flowcharts: `docs/RECEIVER.md`.
 
 ## Not built yet
 - A recording of the real OpenTelemetry Demo (the receiver is built and tested on synthetic replays only; it has not seen real collector traffic yet).
@@ -90,6 +90,7 @@ Limits of the recorder:
 - No authentication. It listens on `127.0.0.1` by default and warns on any other address.
 - The analysis treats the first 100 seconds of the window as normal, so record healthy traffic for at least that long before the incident.
 - Edges need parent span ids. Spans that lose their parent (sampling, broken propagation) give no edge.
+- Deploys are found from `service.version` only. A service that does not set it, or a deploy that keeps the same version text, is not seen. Rollbacks (a service going back to an older version) are not detected. At most 16 versions per service are remembered, and versions longer than 32 bytes are ignored (both are counted in `GET /status`).
 - Tested on synthetic replays. Not yet run against the real OpenTelemetry Demo.
 ## License
 MIT

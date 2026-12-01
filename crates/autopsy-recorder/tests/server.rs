@@ -332,6 +332,38 @@ async fn the_change_cap_gives_409() {
     assert_eq!(second.status(), StatusCode::CONFLICT);
 }
 
+/// Spec 08, DEP-4: the `dep-` ids and the `trace_version` source belong to the deploys
+/// the recorder derives from `service.version`, so a poster cannot take them.
+#[tokio::test]
+async fn changes_with_a_dep_id_or_the_trace_version_source_get_400() {
+    let (_, app) = running(Limits::default());
+    let json = |body: &str| {
+        post(
+            "/changes",
+            "application/json",
+            None,
+            body.as_bytes().to_vec(),
+        )
+    };
+    for refused in [
+        r#"{"id":"dep-1","services":["payment"],"kind":"deploy","description":"x"}"#,
+        r#"{"id":"dep-anything","services":["payment"],"kind":"deploy","description":"x"}"#,
+        r#"{"services":["payment"],"kind":"deploy","description":"x","source":"trace_version"}"#,
+    ] {
+        let response = send(&app, json(refused)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{refused}");
+        let body = text(response).await;
+        assert!(body.contains("reserved"), "{body}");
+    }
+    // Other ids and the other sources are fine.
+    let ok = send(
+        &app,
+        json(r#"{"id":"deploy-7","services":["payment"],"kind":"deploy","description":"x","source":"manual"}"#),
+    )
+    .await;
+    assert_eq!(ok.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 async fn status_shows_the_counters_as_json() {
     let (_, app) = running(Limits::default());
@@ -354,6 +386,11 @@ async fn status_shows_the_counters_as_json() {
     assert_eq!(json["handler"]["requests"], 2);
     assert_eq!(json["handler"]["accepted"], 1);
     assert_eq!(json["handler"]["rejected_unsupported"], 1);
+    // The counters of spec 08, DEP are there from the start, at zero.
+    for counter in ["versions_too_long", "versions_cap", "deploys_dropped"] {
+        assert_eq!(json["aggregator"]["stats"][counter], 0, "{counter}");
+    }
+    assert_eq!(json["aggregator"]["sizes"]["versions"], 0);
 }
 
 /// Ctrl-C path: everything queued BEFORE `finish` ends up in the bundle.

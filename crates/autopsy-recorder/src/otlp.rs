@@ -4,7 +4,8 @@
 //! easy to test with hand-built messages (see the tests at the bottom).
 //!
 //! Reminder of the shape (spec 05, "Learn first" 3):
-//! `ExportTraceServiceRequest` -> `ResourceSpans` (carries `service.name`)
+//! `ExportTraceServiceRequest` -> `ResourceSpans` (carries `service.name` and
+//! `service.version`)
 //! -> `ScopeSpans` -> `Span`.
 use autopsy_core::ServiceId;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
@@ -12,7 +13,7 @@ use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use opentelemetry_proto::tonic::trace::v1::Span;
 use prost::Message;
 
-use crate::aggregate::{Kind, Observation};
+use crate::aggregate::{Kind, Observation, MAX_VERSION_BYTES};
 
 /// Name used when a sender gives no `service.name`.
 pub const UNKNOWN_SERVICE: &str = "unknown_service";
@@ -31,14 +32,26 @@ const NANOS_PER_MICRO: u64 = 1_000;
 /// What the conversion threw away or noticed, per batch.
 ///
 /// Conservation (property A2): `spans_seen == observations + spans_bad_ids +
-/// spans_name_too_long`. `spans_bad_times` is NOT a drop: such a span is kept
-/// with latency 0.
+/// spans_name_too_long`. `spans_bad_times` and `versions_too_long` are NOT
+/// drops: such a span is kept (with latency 0, or without a version).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ConvertCounts {
     pub spans_seen: u64,
     pub spans_bad_ids: u64,
     pub spans_name_too_long: u64,
     pub spans_bad_times: u64,
+    /// Kept spans whose `service.version` was longer than `MAX_VERSION_BYTES`.
+    pub versions_too_long: u64,
+}
+
+/// What a resource says about `service.version` (spec 08, DEP-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResourceVersion {
+    /// Absent, empty, or not a string: the spans have no version.
+    Missing,
+    /// A string longer than `MAX_VERSION_BYTES`: ignored, but counted.
+    TooLong,
+    Found(String),
 }
 
 /// Turn request bytes into the protobuf structs. `prost` does the parsing.
@@ -52,12 +65,17 @@ pub fn to_observations(request: &ExportTraceServiceRequest) -> (Vec<Observation>
     let mut counts = ConvertCounts::default();
     for resource_spans in &request.resource_spans {
         // One name for the whole ResourceSpans (all its spans share the resource).
-        let name = service_name(
-            resource_spans
-                .resource
-                .as_ref()
-                .map(|r| r.attributes.as_slice()),
-        );
+        let attributes = resource_spans
+            .resource
+            .as_ref()
+            .map(|r| r.attributes.as_slice());
+        let name = service_name(attributes);
+        // The version is a resource attribute too: every span of this resource has it.
+        let version = service_version(attributes);
+        let version_text = match &version {
+            ResourceVersion::Found(text) => Some(text.as_str()),
+            ResourceVersion::Missing | ResourceVersion::TooLong => None,
+        };
         for scope_spans in &resource_spans.scope_spans {
             for span in &scope_spans.spans {
                 counts.spans_seen += 1;
@@ -65,8 +83,15 @@ pub fn to_observations(request: &ExportTraceServiceRequest) -> (Vec<Observation>
                     counts.spans_name_too_long += 1;
                     continue;
                 }
-                match convert_span(span, &name, &mut counts) {
-                    Some(observation) => observations.push(observation),
+                match convert_span(span, &name, version_text, &mut counts) {
+                    Some(observation) => {
+                        // Counted per kept span, like the other counters, so the
+                        // number says how much traffic lost its version.
+                        if version == ResourceVersion::TooLong {
+                            counts.versions_too_long += 1;
+                        }
+                        observations.push(observation);
+                    }
                     None => counts.spans_bad_ids += 1,
                 }
             }
@@ -91,8 +116,38 @@ fn service_name(attributes: Option<&[opentelemetry_proto::tonic::common::v1::Key
     found.unwrap_or_else(|| UNKNOWN_SERVICE.to_owned())
 }
 
+/// `service.version` from the resource attributes (spec 08, DEP-1).
+///
+/// Only a non-empty string of at most `MAX_VERSION_BYTES` counts. The limit keeps
+/// a deploy's description ("<service>: <old> -> <new>") under the bundle's 200 bytes,
+/// so a derived deploy can never make an export fail.
+fn service_version(
+    attributes: Option<&[opentelemetry_proto::tonic::common::v1::KeyValue]>,
+) -> ResourceVersion {
+    let Some(list) = attributes else {
+        return ResourceVersion::Missing;
+    };
+    for kv in list {
+        if kv.key != "service.version" {
+            continue;
+        }
+        return match kv.value.as_ref().and_then(|v| v.value.as_ref()) {
+            Some(Value::StringValue(s)) if s.is_empty() => ResourceVersion::Missing,
+            Some(Value::StringValue(s)) if s.len() > MAX_VERSION_BYTES => ResourceVersion::TooLong,
+            Some(Value::StringValue(s)) => ResourceVersion::Found(s.clone()),
+            _ => ResourceVersion::Missing,
+        };
+    }
+    ResourceVersion::Missing
+}
+
 /// `None` means "bad ids, drop it".
-fn convert_span(span: &Span, service: &str, counts: &mut ConvertCounts) -> Option<Observation> {
+fn convert_span(
+    span: &Span,
+    service: &str,
+    version: Option<&str>,
+    counts: &mut ConvertCounts,
+) -> Option<Observation> {
     let trace_id = <[u8; 16]>::try_from(span.trace_id.as_slice()).ok()?;
     let span_id = <[u8; 8]>::try_from(span.span_id.as_slice()).ok()?;
     // All-zero ids are "invalid" in the OTLP spec: they would glue unrelated
@@ -140,6 +195,7 @@ fn convert_span(span: &Span, service: &str, counts: &mut ConvertCounts) -> Optio
         end_secs: i64::try_from(end / NANOS_PER_SEC).unwrap_or(i64::MAX),
         latency_us,
         is_error,
+        version: version.map(str::to_owned),
     })
 }
 
@@ -308,6 +364,67 @@ mod tests {
         plain.span_id = vec![4; 8];
         let (obs, _) = to_observations(&request(named("a"), vec![plain]));
         assert_eq!(obs[0].link, None);
+    }
+
+    fn versioned(name: &str, version: Value) -> Vec<KeyValue> {
+        let mut attrs = named(name);
+        attrs.push(attr("service.version", version));
+        attrs
+    }
+
+    #[test]
+    fn service_version_is_read_from_the_resource_for_every_span() {
+        let mut second = good_span();
+        second.span_id = vec![5; 8];
+        let (obs, counts) = to_observations(&request(
+            versioned("payment", Value::StringValue("1.1.0".to_owned())),
+            vec![good_span(), second],
+        ));
+        assert_eq!(obs.len(), 2);
+        assert!(obs.iter().all(|o| o.version.as_deref() == Some("1.1.0")));
+        assert_eq!(counts.versions_too_long, 0);
+    }
+
+    #[test]
+    fn a_missing_empty_or_non_string_version_is_no_version_and_not_counted() {
+        for attrs in [
+            named("payment"),
+            versioned("payment", Value::StringValue(String::new())),
+            versioned("payment", Value::IntValue(3)),
+        ] {
+            let (obs, counts) = to_observations(&request(attrs, vec![good_span()]));
+            assert_eq!(obs[0].version, None);
+            assert_eq!(counts.versions_too_long, 0);
+        }
+    }
+
+    #[test]
+    fn a_version_over_32_bytes_is_ignored_and_counted_per_kept_span() {
+        let at_limit = "v".repeat(MAX_VERSION_BYTES);
+        let (obs, counts) = to_observations(&request(
+            versioned("payment", Value::StringValue(at_limit.clone())),
+            vec![good_span()],
+        ));
+        assert_eq!(obs[0].version.as_deref(), Some(at_limit.as_str()));
+        assert_eq!(counts.versions_too_long, 0);
+
+        let mut bad_ids = good_span();
+        bad_ids.trace_id = vec![1; 3];
+        let mut second = good_span();
+        second.span_id = vec![5; 8];
+        let (obs, counts) = to_observations(&request(
+            versioned(
+                "payment",
+                Value::StringValue("v".repeat(MAX_VERSION_BYTES + 1)),
+            ),
+            vec![good_span(), second, bad_ids],
+        ));
+        // The spans themselves are kept; only the version is dropped.
+        assert_eq!(obs.len(), 2);
+        assert!(obs.iter().all(|o| o.version.is_none()));
+        // The span with bad ids is dropped for that reason and not counted twice.
+        assert_eq!(counts.versions_too_long, 2);
+        assert_eq!(counts.spans_bad_ids, 1);
     }
 
     #[test]
