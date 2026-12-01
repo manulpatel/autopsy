@@ -6,6 +6,7 @@ import { Suspects } from './components/Suspects';
 import { Timeline } from './components/Timeline';
 import { analyze, checkClaims, inspect, loadEngine, version } from './engine';
 import { clock } from './graph';
+import { loadTemplate, saveTemplate } from './traceLinks';
 import type { BundleJson, ClaimResult, Report, SampleIndexEntry } from './types';
 
 const SAMPLES = `${import.meta.env.BASE_URL}samples/`;
@@ -28,6 +29,11 @@ export function App() {
   const [index, setIndex] = useState(0);
 
   const [pmText, setPmText] = useState('');
+  const [traceTemplate, setTraceTemplate] = useState(loadTemplate);
+  const changeTraceTemplate = (template: string) => {
+    setTraceTemplate(template);
+    saveTemplate(template);
+  };
   const [results, setResults] = useState<ClaimResult[] | null>(null);
   const [pmError, setPmError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -248,7 +254,7 @@ export function App() {
               <Timeline bundle={bundle} report={report} service={selected} index={index} onIndex={setIndex} />
             </section>
             <Suspects report={report} excluded={excluded} onToggle={toggleExcluded} />
-            <Evidence report={report} service={selected} />
+            <Evidence report={report} service={selected} traceTemplate={traceTemplate} onTraceTemplate={changeTraceTemplate} />
           </div>
 
           <Claims text={pmText} onText={setPmText} results={results} error={pmError} />

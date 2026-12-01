@@ -150,3 +150,10 @@ footer { color: var(--muted); font-size: 0.8rem; text-align: center; margin-top:
 .revert.none { color: var(--red); }
 .revert.no_data { color: var(--muted); }
 .steps { padding-left: 18px; margin: 4px 0; font-size: 0.9rem; }
+
+/* Structured assertion under each claim sentence (R8): the part the engine really checks. */
+.assertion { display: flex; flex-wrap: wrap; gap: 4px 10px; margin: 2px 0 4px; font-family: ui-monospace, Menlo, monospace; font-size: 0.8rem; }
+.assertion-type { font-weight: 600; }
+.assertion-name { color: var(--muted); }
+.trace-template { display: block; margin-top: 8px; }
+.trace-template input { width: 100%; font-family: ui-monospace, Menlo, monospace; font-size: 0.8rem; }

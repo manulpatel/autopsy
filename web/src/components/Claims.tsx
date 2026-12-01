@@ -1,4 +1,4 @@
-import { tally } from '../claims';
+import { assertionOf, claimsOf, tally } from '../claims';
 import type { ClaimResult, ClaimStatus } from '../types';
 
 interface Props {
@@ -17,6 +17,9 @@ const LABEL: Record<ClaimStatus, string> = {
 /** The postmortem under examination: edit the JSON and every claim is re-checked. */
 export function Claims({ text, onText, results, error }: Props) {
   const counts = results ? tally(results) : null;
+  // The results come back in the order of the claims in the text, so the same index finds
+  // the structured assertion each sentence is checked by.
+  const claims = claimsOf(text);
   return (
     <section className="card claims">
       <h2>Claims under examination</h2>
@@ -44,6 +47,7 @@ export function Claims({ text, onText, results, error }: Props) {
                 <span className={`badge ${r.status}`}>{LABEL[r.status]}</span>
                 <div>
                   <div className="claim-text">{r.text}</div>
+                  <Assertion claim={claims[i]} />
                   <div className="claim-detail">{r.detail}</div>
                   {r.wording.status === 'mismatch' && (
                     <div className="wording-mismatch" role="note">
@@ -68,5 +72,21 @@ export function Claims({ text, onText, results, error }: Props) {
         />
       </details>
     </section>
+  );
+}
+
+/** The structured check behind a sentence: the part the engine actually verifies. */
+function Assertion({ claim }: { claim: unknown }) {
+  const a = assertionOf(claim);
+  if (!a) return null;
+  return (
+    <div className="assertion" aria-label="Structured assertion">
+      <span className="assertion-type">{a.type}</span>
+      {a.fields.map(([name, value]) => (
+        <span key={name} className="assertion-field">
+          <span className="assertion-name">{name}</span> {value}
+        </span>
+      ))}
+    </div>
   );
 }
