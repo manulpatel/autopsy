@@ -5,6 +5,7 @@ import init, {
   check_claims,
   engine_version,
   inspect_bundle,
+  markdown_report,
 } from './wasm/pkg/autopsy_wasm.js';
 import type { BundleJson, ClaimResult, Report } from './types';
 
@@ -39,4 +40,12 @@ export function checkClaims(
   return JSON.parse(
     check_claims(bytes, postmortemJson, JSON.stringify(excluded)),
   ) as ClaimResult[];
+}
+
+/**
+ * The incident as Markdown, written by the same Rust function as `analyze --markdown`.
+ * `postmortemJson` empty means no claims. Throws on an invalid bundle or postmortem.
+ */
+export function markdown(bytes: Uint8Array, postmortemJson: string, excluded: string[]): string {
+  return JSON.parse(markdown_report(bytes, postmortemJson, JSON.stringify(excluded))) as string;
 }

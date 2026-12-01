@@ -4,10 +4,12 @@
 //!   autopsy-recorder analyze incident.autopsy
 //!   autopsy-recorder analyze incident.autopsy --postmortem pm.json
 //!   autopsy-recorder analyze incident.autopsy --exclude chg-1,chg-2 --json
+//!   autopsy-recorder analyze incident.autopsy --markdown > incident.md
 //!
 //! `record` listens for OTLP/HTTP traces, takes change events on
 //! `POST /changes`, and on Ctrl-C writes a `.autopsy` bundle. `analyze` reads
-//! a bundle and checks an AI-written postmortem against it.
+//! a bundle and checks an AI-written postmortem against it; `--markdown` prints
+//! the same report as a Markdown document (spec 11).
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
@@ -15,7 +17,7 @@ use anyhow::{bail, Context, Result};
 use autopsy_core::analysis::{Report, ServiceStatus};
 use autopsy_core::claims::{ClaimResult, Status};
 use autopsy_core::WordingStatus;
-use autopsy_core::{analyze, check_postmortem, decode, parse_postmortem, ChangeId};
+use autopsy_core::{analyze, check_postmortem, decode, parse_postmortem, to_markdown, ChangeId};
 use autopsy_recorder::config::{Config, Limits, DEFAULT_LISTEN};
 use autopsy_recorder::export::write_bundle;
 use autopsy_recorder::flags::{parse_service_map, FlagWatcher};
@@ -27,13 +29,15 @@ use autopsy_recorder::server::{
 /// loop must not fill the disk: each file is small, but the count is bounded.
 const MAX_SNAPSHOTS: usize = 50;
 
-const USAGE: &str = "usage:\n  autopsy-recorder mcp --bundle FILE.autopsy      (an AI agent talks to it over stdin/stdout)\n  autopsy-recorder attach FILE.autopsy POSTMORTEM.json [--out FILE]   (store a postmortem inside the bundle)\n  autopsy-recorder record [--listen ADDR] [--out FILE] [--queue N] [--retain-buckets N] [--flags FILE [--flag-services FILE]]\n  autopsy-recorder analyze FILE.autopsy [--postmortem FILE.json] [--exclude ID[,ID...]] [--json]";
+const USAGE: &str = "usage:\n  autopsy-recorder mcp --bundle FILE.autopsy      (an AI agent talks to it over stdin/stdout)\n  autopsy-recorder attach FILE.autopsy POSTMORTEM.json [--out FILE]   (store a postmortem inside the bundle)\n  autopsy-recorder record [--listen ADDR] [--out FILE] [--queue N] [--retain-buckets N] [--flags FILE [--flag-services FILE]]\n  autopsy-recorder analyze FILE.autopsy [--postmortem FILE.json] [--exclude ID[,ID...]] [--json | --markdown]\n      (--markdown: the incident as a Markdown postmortem, with the claims of --postmortem or of the one stored in the bundle)";
 
 struct Options {
     bundle_path: String,
     postmortem_path: Option<String>,
     excluded: Vec<ChangeId>,
     json: bool,
+    /// Print the report as Markdown (spec 11) instead of plain text.
+    markdown: bool,
 }
 
 enum Command {
@@ -144,6 +148,7 @@ fn parse_analyze(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
     let mut postmortem_path = None;
     let mut excluded = Vec::new();
     let mut json = false;
+    let mut markdown = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--postmortem" => {
@@ -156,6 +161,7 @@ fn parse_analyze(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
                 excluded.extend(list.split(',').filter(|s| !s.is_empty()).map(ChangeId::new));
             }
             "--json" => json = true,
+            "--markdown" => markdown = true,
             flag if flag.starts_with("--") => return Err(format!("unknown flag: {flag}\n{USAGE}")),
             path => {
                 if bundle_path.replace(path.to_owned()).is_some() {
@@ -164,11 +170,15 @@ fn parse_analyze(mut args: impl Iterator<Item = String>) -> Result<Options, Stri
             }
         }
     }
+    if json && markdown {
+        return Err(format!("choose one of --json and --markdown\n{USAGE}"));
+    }
     Ok(Options {
         bundle_path: bundle_path.ok_or_else(|| format!("missing FILE.autopsy\n{USAGE}"))?,
         postmortem_path,
         excluded,
         json,
+        markdown,
     })
 }
 
@@ -190,6 +200,17 @@ async fn main() -> Result<()> {
 fn run_analyze(options: &Options) -> Result<()> {
     let bundle = decode(&std::fs::read(&options.bundle_path)?)?;
     let report = analyze(&bundle, &options.excluded);
+    if options.markdown {
+        // A postmortem file wins over the one stored in the bundle, as below.
+        let given = match &options.postmortem_path {
+            Some(path) => Some(parse_postmortem(&std::fs::read(path)?)?),
+            None => None,
+        };
+        let postmortem = given.as_ref().or_else(|| bundle.postmortem());
+        // `print!`, not `println!`: the text already ends with a newline.
+        print!("{}", to_markdown(&report, &bundle, postmortem));
+        return Ok(());
+    }
     let results = match &options.postmortem_path {
         Some(path) => {
             let postmortem = parse_postmortem(&std::fs::read(path)?)?;
@@ -557,6 +578,25 @@ mod tests {
         assert_eq!(o.postmortem_path.as_deref(), Some("p.json"));
         assert_eq!(o.excluded.len(), 2);
         assert!(o.json);
+        assert!(!o.markdown);
+    }
+
+    #[test]
+    fn parses_markdown_and_refuses_it_with_json() {
+        let Ok(Command::Analyze(o)) = parse_args(args(&[
+            "analyze",
+            "a.autopsy",
+            "--markdown",
+            "--postmortem",
+            "p.json",
+        ])) else {
+            panic!("expected an analyze command");
+        };
+        assert!(o.markdown);
+        assert!(!o.json);
+        assert_eq!(o.postmortem_path.as_deref(), Some("p.json"));
+        assert!(parse_args(args(&["analyze", "a", "--markdown", "--json"])).is_err());
+        assert!(USAGE.contains("--markdown"));
     }
 
     #[test]

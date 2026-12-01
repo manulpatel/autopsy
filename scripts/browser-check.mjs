@@ -5,8 +5,9 @@
 // `vite preview` on port 4173 (BASE_URL env var overrides the address).
 //   node scripts/browser-check.mjs      (screenshots go to $OUT, default /tmp/autopsy-check)
 //
-// It opens the wording-lie sample, edits the postmortem JSON, and prints what
-// the page shows. It exits non-zero if an expectation fails.
+// It opens the wording-lie sample, edits the postmortem JSON, opens the complex
+// sample, checks the Markdown export (copy button, download link, clipboard),
+// and prints what the page shows. It exits non-zero if an expectation fails.
 import { spawn } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 
@@ -144,6 +145,46 @@ const complex = JSON.parse(await evaluate(`JSON.stringify({
 })`));
 console.log('complex:', JSON.stringify(complex));
 await shot('complex');
+
+// 6. Markdown export (spec 11): the button exists and is labelled, the download link holds the
+// engine's text as a Blob (no network), and a click on the button reports its outcome
+// (headless Chrome may refuse the clipboard; then the fallback message must show).
+const md = JSON.parse(await evaluate(`(async () => {
+  const button = [...document.querySelectorAll('button')].find((b) => b.innerText.trim() === 'Copy as Markdown');
+  const link = [...document.querySelectorAll('a')].find((a) => a.innerText.trim() === 'Download .md');
+  const text = link ? await (await fetch(link.href)).text() : '';
+  button?.click();
+  await new Promise((r) => setTimeout(r, 300));
+  return JSON.stringify({
+    button: !!button,
+    label: button?.getAttribute('aria-label') ?? '',
+    href: link?.href.slice(0, 5) ?? '',
+    download: link?.getAttribute('download') ?? '',
+    starts: text.slice(0, 26),
+    tally: text.includes('- Tally: 6 supported, 0 contradicted, 0 unverifiable, 0 wording mismatches.'),
+    status: document.querySelector('.export-status')?.innerText ?? '',
+  });
+})()`));
+console.log('markdown export:', JSON.stringify(md));
+
+// 7. The same click with clipboard permission granted: the text on the clipboard is the
+// downloaded text, byte for byte.
+await send('Browser.grantPermissions', {
+  origin: new URL(BASE_URL).origin,
+  permissions: ['clipboardReadWrite', 'clipboardSanitizedWrite'],
+});
+await send('Page.bringToFront');
+const copied = JSON.parse(await evaluate(`(async () => {
+  const button = [...document.querySelectorAll('button')].find((b) => b.innerText.trim() === 'Copy as Markdown');
+  const link = [...document.querySelectorAll('a')].find((a) => a.innerText.trim() === 'Download .md');
+  button.click();
+  await new Promise((r) => setTimeout(r, 300));
+  let clip = '';
+  try { clip = await navigator.clipboard.readText(); } catch (e) { clip = 'read failed: ' + e; }
+  const file = await (await fetch(link.href)).text();
+  return JSON.stringify({ status: document.querySelector('.export-status')?.innerText ?? '', same: clip === file, length: clip.length });
+})()`));
+console.log('markdown copy (granted):', JSON.stringify(copied));
 console.log('console problems:', problems.length ? problems : 'none');
 const expect = (cond, what) => {
   if (!cond) { console.error('FAILED:', what); process.exitCode = 1; }
@@ -155,6 +196,11 @@ expect(tampered.tally[1] === '3 contradicted' && tampered.mismatches === 0, 'tam
 expect(complex.groups === 2, 'complex: suspects are grouped in two sites');
 expect(complex.reverts.some((r) => r.includes('recovered')), 'complex: revert evidence is shown');
 expect(complex.tally[0] === '6 supported' && complex.mismatches === 0, 'complex: honest postmortem is 6 supported');
+expect(md.button && md.label.includes('Markdown'), 'markdown: a labelled "Copy as Markdown" button exists');
+expect(md.href === 'blob:' && md.download === 'complex-outage.md', 'markdown: "Download .md" is a Blob link named after the bundle');
+expect(md.starts === '# Autopsy incident report\n' && md.tally, 'markdown: the downloaded text is the engine report with the claims tally');
+expect(/Copied|Download \.md/.test(md.status), 'markdown: the copy reports its outcome (copied, or a fallback message)');
+expect(copied.status.startsWith('Copied') && copied.same, 'markdown: with permission, the clipboard holds exactly the downloaded text');
 expect(problems.length === 0, 'no console errors');
 ws.close();
 chrome.kill();

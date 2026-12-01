@@ -47,6 +47,11 @@ h3 { font-size: 0.95rem; margin-top: 14px; color: var(--muted); }
 .verdict-label { font: 11px ui-monospace, Menlo, monospace; letter-spacing: 0.25em; color: var(--green); }
 .verdict-text { font-size: 1.25rem; font-weight: 600; margin: 4px 0; }
 .verdict-sub { color: var(--muted); font-size: 0.85rem; }
+/* Markdown export (spec 11): copy button, download link, status line. */
+.export { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
+.export a.button { text-decoration: none; }
+.export .button.disabled, .export button:disabled { opacity: 0.5; cursor: not-allowed; }
+.export-status { color: var(--muted); font-size: 0.85rem; }
 
 button, .button {
   background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 8px;

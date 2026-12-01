@@ -17,6 +17,7 @@ engine, running in your browser as WebAssembly, check every claim.
 - **More claim kinds**: `fault_site`, `site_cause`, `step_rise` and `recovered_after_revert`, checked the same way as the older ones.
 - **Fake-incident generator** with a known cause and decoys, used to test the engine. Scenarios: `single`, `two-sites`, `stepwise`, `shared-change`, `reverted-full`, `reverted-partial`, `complex`.
 - `autopsy-recorder analyze` command-line tool.
+- **Markdown export** (spec 11): one pure engine function writes the incident as a postmortem document (summary, impact, timeline, claims with verdicts, evidence, limits). `analyze --markdown` prints it, and the viewer's **Copy as Markdown** button and **Download .md** link give the same bytes. Names, descriptions and AI sentences are escaped, so a hostile bundle cannot split a table, start a heading, make a link or inject HTML. AI sentences only appear next to their verdict and the fixed line "they are not facts".
 - **Recorder** (`autopsy-recorder record`): an OTLP/HTTP receiver with a bounded queue (a full queue answers 503 with `Retry-After`), an aggregator that builds 10-second RED statistics per service and call edge, `POST /changes` for flag flips and deploys, deploys detected on its own from a new `service.version` on a service's spans (set it in your OpenTelemetry SDK, for example `OTEL_RESOURCE_ATTRIBUTES=service.version=1.4.2`; each new version becomes a `deploy` change `dep-<n>` at the moment its first span ended), `GET /status`, and a Ctrl-C export to a `.autopsy` file. Tested with property tests and an end-to-end replay of synthetic incidents over a real socket. How it works, with flowcharts: `docs/RECEIVER.md`.
 
 ## Not built yet
@@ -36,6 +37,10 @@ cargo run -p autopsy-recorder -- analyze web/public/samples/shop-outage.autopsy 
 # same incident, right checks but wrong sentences: 5 supported, 5 wording mismatches
 cargo run -p autopsy-recorder -- analyze web/public/samples/shop-outage.autopsy \
     --postmortem web/public/samples/shop-outage.wording-lie.json
+# the same analysis as a Markdown postmortem to paste into a ticket (without --postmortem it
+# uses the postmortem stored in the bundle by `attach`, if any; --exclude works too)
+cargo run -p autopsy-recorder -- analyze web/public/samples/complex-outage.autopsy \
+    --postmortem web/public/samples/complex-outage.honest.json --markdown > incident.md
 
 # Make a new fake incident (known cause) and a sample postmortem
 cargo run -p autopsy-core --features synth --example synth -- --seed 7 \
@@ -73,6 +78,11 @@ checks each claim's structured assertion. A separate wording check compares the 
 The wording check does not catch a wrong direction ("errors fell" next to a rising number),
 negation ("did not fail") or vague sentences, and one right figure next to a wrong one still passes.
 It reads UTC clock times only.
+
+Limits of the Markdown export:
+- Escaping targets GFM, the common Markdown dialect with tables and bare-URL autolinks. Other renderers have their own extras (wiki macros, `{{...}}` templates, `:emoji:`), which are not escaped.
+- Text from the bundle is shown escaped, so raw Markdown reads less nicely (`per\_mille`, `off -&gt; on`); the rendered page shows the original characters.
+- Long sections are capped (100 affected services, 200 timeline events, 100 claims, 50 evidence rows) with a line saying how many were left out.
 
 Limits of the several-culprit analysis:
 - A culprit hidden behind a victim is not found: a service only counts as a fault site when none of the services it calls is broken too.

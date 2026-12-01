@@ -6,7 +6,7 @@
 //! so they can be tested natively; the `#[wasm_bindgen]` functions only
 //! convert the error message into a JavaScript exception.
 
-use autopsy_core::{analyze, check_postmortem, decode, parse_postmortem, ChangeId};
+use autopsy_core::{analyze, check_postmortem, decode, parse_postmortem, to_markdown, ChangeId};
 use wasm_bindgen::prelude::*;
 
 /// `["chg-1","chg-2"]` -> change ids. An empty string means "none".
@@ -49,6 +49,27 @@ pub fn check_inner(
     to_json(&check_postmortem(&report, &postmortem))
 }
 
+/// The incident as a Markdown document (spec 11), returned as a JSON string.
+///
+/// `postmortem_json` empty means "no postmortem": the viewer has already put a
+/// postmortem stored in the bundle into its text box, so the box is the one
+/// source of truth and clearing it really removes the claims.
+pub fn markdown_inner(
+    bytes: &[u8],
+    postmortem_json: &str,
+    excluded_json: &str,
+) -> Result<String, String> {
+    let bundle = decode(bytes).map_err(|e| e.to_string())?;
+    let excluded = parse_excluded(excluded_json)?;
+    let postmortem = if postmortem_json.trim().is_empty() {
+        None
+    } else {
+        Some(parse_postmortem(postmortem_json.as_bytes()).map_err(|e| e.to_string())?)
+    };
+    let report = analyze(&bundle, &excluded);
+    to_json(&to_markdown(&report, &bundle, postmortem.as_ref()))
+}
+
 /// Read a `.autopsy` file and return the bundle as JSON text.
 #[wasm_bindgen]
 pub fn inspect_bundle(bytes: &[u8]) -> Result<String, JsError> {
@@ -69,6 +90,16 @@ pub fn check_claims(
     excluded_json: &str,
 ) -> Result<String, JsError> {
     check_inner(bytes, postmortem_json, excluded_json).map_err(|m| JsError::new(&m))
+}
+
+/// The incident as Markdown, as a JSON string. An empty `postmortem_json` means no claims.
+#[wasm_bindgen]
+pub fn markdown_report(
+    bytes: &[u8],
+    postmortem_json: &str,
+    excluded_json: &str,
+) -> Result<String, JsError> {
+    markdown_inner(bytes, postmortem_json, excluded_json).map_err(|m| JsError::new(&m))
 }
 
 /// Which engine build is running (shown in the page footer).
@@ -129,6 +160,30 @@ mod tests {
         assert!(analyze_inner(&sample(), "{oops").is_err());
         assert!(check_inner(&sample(), "not json", "").is_err());
         assert!(inspect_inner(&[]).is_err());
+    }
+
+    #[test]
+    fn markdown_crosses_the_boundary_as_a_json_string() {
+        let json = markdown_inner(&sample(), "", "").expect("works");
+        let md: String = serde_json::from_str(&json).expect("a JSON string");
+        assert!(md.starts_with("# Autopsy incident report\n"));
+        assert!(md.contains("No postmortem was attached"));
+        let report: serde_json::Value =
+            serde_json::from_str(&analyze_inner(&sample(), "").expect("works")).expect("json");
+        let top = report["ranking"][0]["change"].as_str().expect("id");
+        let pm = format!(
+            r#"{{"title":"t","claims":[{{"text":"{top} did it.","check":{{"type":"top_change","change_id":"{top}"}}}}]}}"#
+        );
+        let with_claims: String =
+            serde_json::from_str(&markdown_inner(&sample(), &pm, "").expect("works")).expect("str");
+        assert!(with_claims.contains("| SUPPORTED |"));
+        let excluded = format!("[\"{top}\"]");
+        let without_top: String =
+            serde_json::from_str(&markdown_inner(&sample(), "", &excluded).expect("works"))
+                .expect("str");
+        assert!(without_top.contains(&format!("- Excluded by the reader: {top}.")));
+        assert!(markdown_inner(&sample(), "not json", "").is_err());
+        assert!(markdown_inner(b"not a bundle", "", "").is_err());
     }
 
     #[test]

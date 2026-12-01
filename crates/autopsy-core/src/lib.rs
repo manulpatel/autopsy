@@ -17,6 +17,7 @@ pub mod codec;
 pub mod error;
 pub mod histogram;
 pub mod ids;
+pub mod markdown;
 pub mod red;
 pub mod steps;
 #[cfg(feature = "synth")]
@@ -35,6 +36,7 @@ pub use codec::{decode, decode_with_limit, encode, to_json_pretty, MAX_DECOMPRES
 pub use error::{BundleError, ValidationError};
 pub use histogram::{bucket_bounds, bucket_index, LogHistogram, Permille, NUM_BUCKETS};
 pub use ids::{EdgeKey, ServiceId};
+pub use markdown::{to_markdown, MAX_MARKDOWN_BYTES};
 pub use red::RedStats;
 pub use time::{BucketTs, BUCKET_SECS};
 pub use wording::{Wording, WordingStatus};

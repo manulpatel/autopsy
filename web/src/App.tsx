@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Claims } from './components/Claims';
 import { Evidence } from './components/Evidence';
+import { ExportMarkdown } from './components/ExportMarkdown';
 import { ServiceGraph } from './components/ServiceGraph';
 import { Suspects } from './components/Suspects';
 import { Timeline } from './components/Timeline';
@@ -244,6 +245,7 @@ export function App() {
                 open another
               </button>
             </div>
+            {bytes && <ExportMarkdown bytes={bytes} postmortemText={pmText} excluded={excluded} fileName={fileName} />}
           </section>
 
           <div className="grid">
