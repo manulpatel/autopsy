@@ -57,14 +57,29 @@ export function withVariant(doc, key, variant) {
   }
   const copy = structuredClone(doc);
   copy.flags[key].defaultVariant = variant;
+  setTargetingThen(copy.flags[key], variant);
   return copy;
+}
+/**
+ * Pure: a flag with a rule of the form {"if": [condition, THEN, ELSE]} (productCatalogFailure) is
+ * decided by THEN for the matching requests and ignores defaultVariant. Found on 2026-12-01: with
+ * only defaultVariant edited the flag never turned on, and two scenarios recorded no fault at all.
+ * So THEN follows the variant too (defaultVariant stays in step, which is what the recorder's
+ * flag watcher reads).
+ */
+export function setTargetingThen(flag, variant) {
+  const rule = flag.targeting?.if;
+  if (Array.isArray(rule) && rule.length === 3 && variant in flag.variants) rule[1] = variant;
 }
 
 /** Pure: every flag back to "off" where it has such a variant. */
 export function allOff(doc) {
   const copy = structuredClone(doc);
   for (const flag of Object.values(copy.flags)) {
-    if ('off' in flag.variants) flag.defaultVariant = 'off';
+    if ('off' in flag.variants) {
+      flag.defaultVariant = 'off';
+      setTargetingThen(flag, 'off');
+    }
   }
   return copy;
 }
