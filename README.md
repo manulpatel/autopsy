@@ -20,11 +20,17 @@ engine, running in your browser as WebAssembly, check every claim.
 - **Markdown export** (spec 11): one pure engine function writes the incident as a postmortem document (summary, impact, timeline, claims with verdicts, evidence, limits). `analyze --markdown` prints it, and the viewer's **Copy as Markdown** button and **Download .md** link give the same bytes. Names, descriptions and AI sentences are escaped, so a hostile bundle cannot split a table, start a heading, make a link or inject HTML. AI sentences only appear next to their verdict and the fixed line "they are not facts".
 - **Recorder** (`autopsy-recorder record`): an OTLP/HTTP receiver with a bounded queue (a full queue answers 503 with `Retry-After`), an aggregator that builds 10-second RED statistics per service and call edge, `POST /changes` for flag flips and deploys, deploys detected on its own from a new `service.version` on a service's spans (set it in your OpenTelemetry SDK, for example `OTEL_RESOURCE_ATTRIBUTES=service.version=1.4.2`; each new version becomes a `deploy` change `dep-<n>` at the moment its first span ended), `GET /status`, and a Ctrl-C export to a `.autopsy` file. Tested with property tests and an end-to-end replay of synthetic incidents over a real socket. How it works, with flowcharts: `docs/RECEIVER.md`.
 
+- **Flag watcher** (`record --flags FILE`): reads a flagd-format flag file every second and records each flip as a change, with the services it affects and a link to the change it undoes.
+- **Snapshots** (`POST /snapshot`): writes a bundle without stopping the recorder, so an alert webhook can cut the evidence at the moment it fires.
+- **MCP server** (`autopsy-recorder mcp --bundle FILE`): read-only tools and a `write_postmortem` prompt, so an AI agent investigates through the engine. Tested over a real stdio pipe.
+- **Postmortem inside the bundle** (`autopsy-recorder attach`): one file carries the evidence and the checked AI claims.
+- **Tested on a real system**: the OpenTelemetry Demo (about 20 services), recorded through one extra Collector exporter (`otel-demo-config/`), with 28 failure scenarios whose expected answers were written before any run (`scripts/scenarios.json`, runner `scripts/run-scenario.mjs`).
+
 ## Not built yet
-- A recording of the real OpenTelemetry Demo (the receiver is built and tested on synthetic replays only; it has not seen real collector traffic yet).
-- MCP server so Kiro writes the postmortem itself.
+- The AI loop end to end with Kiro through MCP (the server is built; the recorded Kiro session is not done).
+- Rollback detection from versions (a version going back to an earlier one).
 - Deploy to GitHub Pages has not been run yet.
-- Sample incidents are synthetic; thresholds are not yet tuned on real recordings.
+- Published accuracy numbers on the real demo (the runs exist; the write-up does not).
 
 ## Try it
 ```bash
@@ -90,7 +96,7 @@ Limits of the several-culprit analysis:
 - Ramps, and jumps smaller than 10 percentage points, are not found as steps.
 - Two changes that land in the same window can be blamed for a joint step; the engine lists both and does not split it.
 - Interaction effects (two changes that only break things together) are not modelled.
-- The thresholds were tuned on synthetic incidents, not on real recordings.
+- The thresholds were first tuned on synthetic incidents, then checked on real recordings of the OpenTelemetry Demo. On those, faults that fail only 7 to 13% of requests (the demo's cart and ad faults) were missed by the 15-point error rule; slow tails need about 3 minutes of evidence; a fault inside a service that emits no spans (the demo's image provider) is invisible.
 - Revert evidence can be a coincidence: the service may have recovered for another reason at the same moment. It raises a suspect, it does not prove it.
 
 Limits of the recorder:
@@ -101,6 +107,6 @@ Limits of the recorder:
 - The analysis treats the first 100 seconds of the window as normal, so record healthy traffic for at least that long before the incident.
 - Edges need parent span ids. Spans that lose their parent (sampling, broken propagation) give no edge.
 - Deploys are found from `service.version` only. A service that does not set it, or a deploy that keeps the same version text, is not seen. Rollbacks (a service going back to an older version) are not detected. At most 16 versions per service are remembered, and versions longer than 32 bytes are ignored (both are counted in `GET /status`).
-- Tested on synthetic replays. Not yet run against the real OpenTelemetry Demo.
+- Load measured on one laptop (Docker VM, 12 GB): up to 600 simulated users (122 requests a second) with no rejection. A synthetic span flood to find the queue's limit is still to do.
 ## License
 MIT
