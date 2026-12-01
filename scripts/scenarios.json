@@ -302,6 +302,632 @@
         "incident": false,
         "note": "Only the two watcher checks (saw every flip, revert links) mean anything here."
       }
+    },
+    "catalog-cascade": {
+      "description": "A deep dependency fails. product-catalog is called by frontend, checkout and recommendation, so many services show errors and only one is the cause.",
+      "total_s": 640,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "productCatalogFailure",
+          "variant": "on"
+        },
+        {
+          "at_s": 440,
+          "flag": "productCatalogFailure",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "product-catalog"
+        ],
+        "top_change_step": 0,
+        "revert": "confirmed",
+        "note": "The flag fails one product id only, so the error rate may be modest. Callers (frontend, checkout, recommendation) must be victims, not sites."
+      }
+    },
+    "catalog-lock": {
+      "description": "The same deep service becomes slow, not broken: lock contention on its database.",
+      "total_s": 600,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "productCatalogLockContention",
+          "variant": "on"
+        },
+        {
+          "at_s": 400,
+          "flag": "productCatalogLockContention",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "product-catalog"
+        ],
+        "signal": "latency",
+        "top_change_step": 0,
+        "note": "Latency only, no errors. Callers become slow too, so this tests victim versus cause on latency. Prediction, not sure it is visible at all."
+      }
+    },
+    "noisy-decoys": {
+      "description": "Two flags that cannot show up in traces (browser-side slowdown, a metric-only flag) are flipped, then a real fault in ad. The decoys must not be blamed.",
+      "total_s": 600,
+      "steps": [
+        {
+          "at_s": 150,
+          "flag": "webInteractionSlowdown",
+          "variant": "600k"
+        },
+        {
+          "at_s": 170,
+          "flag": "cartMetricCardinalityOverflow",
+          "variant": "on"
+        },
+        {
+          "at_s": 210,
+          "flag": "adHighCpu",
+          "variant": "on"
+        },
+        {
+          "at_s": 400,
+          "flag": "adHighCpu",
+          "variant": "off",
+          "reverts_step": 2
+        },
+        {
+          "at_s": 420,
+          "flag": "cartMetricCardinalityOverflow",
+          "variant": "off",
+          "reverts_step": 1
+        },
+        {
+          "at_s": 430,
+          "flag": "webInteractionSlowdown",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "ad"
+        ],
+        "top_change_step": 2,
+        "note": "adHighCpu may only slow a service nobody depends on. If the engine sees nothing, that is a recall miss on a weak signal. The two decoys must never be the top change."
+      }
+    },
+    "overlap-three": {
+      "description": "Three independent faults that overlap in time, fixed in a different order than they started.",
+      "total_s": 760,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "paymentFailure",
+          "variant": "50%"
+        },
+        {
+          "at_s": 260,
+          "flag": "cartFailure",
+          "variant": "100%"
+        },
+        {
+          "at_s": 320,
+          "flag": "productCatalogFailure",
+          "variant": "on"
+        },
+        {
+          "at_s": 450,
+          "flag": "productCatalogFailure",
+          "variant": "off",
+          "reverts_step": 2
+        },
+        {
+          "at_s": 510,
+          "flag": "paymentFailure",
+          "variant": "off",
+          "reverts_step": 0
+        },
+        {
+          "at_s": 560,
+          "flag": "cartFailure",
+          "variant": "off",
+          "reverts_step": 1
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "payment",
+          "cart",
+          "product-catalog"
+        ],
+        "note": "Hardest realistic case: checkout sees errors from all three. Expect some trouble separating overlapping onsets. Recall of all three sites is the target."
+      }
+    },
+    "wrong-fix": {
+      "description": "Payment fails. Someone flips an unrelated flag as a fix attempt (does nothing), and only later the real flag is undone.",
+      "total_s": 640,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "paymentFailure",
+          "variant": "50%"
+        },
+        {
+          "at_s": 300,
+          "flag": "adManualGc",
+          "variant": "on"
+        },
+        {
+          "at_s": 420,
+          "flag": "paymentFailure",
+          "variant": "off",
+          "reverts_step": 0
+        },
+        {
+          "at_s": 440,
+          "flag": "adManualGc",
+          "variant": "off",
+          "reverts_step": 1
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "payment"
+        ],
+        "top_change_step": 0,
+        "revert": "confirmed",
+        "note": "The change at 300 s happened during the incident and changed nothing. It must not be the top suspect, and the recovery at 420 s must be tied to the payment change."
+      }
+    },
+    "cart-ramp": {
+      "description": "A fault that creeps up: 10%, then 50%, then 100% of cart calls fail, then is fixed.",
+      "total_s": 720,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "cartFailure",
+          "variant": "10%"
+        },
+        {
+          "at_s": 320,
+          "flag": "cartFailure",
+          "variant": "50%"
+        },
+        {
+          "at_s": 440,
+          "flag": "cartFailure",
+          "variant": "100%"
+        },
+        {
+          "at_s": 560,
+          "flag": "cartFailure",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "cart"
+        ],
+        "steps": 3,
+        "note": "The 10% stage is small and may be missed. A 2-step answer would mean the first stage was lost in noise; report honestly."
+      }
+    },
+    "kafka-throttle": {
+      "description": "The fraud-detection consumer is slowed by 3 s per record: a backlog grows while every request still succeeds.",
+      "total_s": 600,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "kafkaQueueProblems",
+          "variant": "3sec"
+        },
+        {
+          "at_s": 400,
+          "flag": "kafkaQueueProblems",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "fraud-detection"
+        ],
+        "note": "Consumers are linked to producers by span links. Prediction only: the slowdown is inside the consumer, so it may show as latency on fraud-detection, or nothing at all."
+      }
+    },
+    "image-slow": {
+      "description": "Product images load slowly (5 s). The cause sits behind the proxy, near the edge of the system.",
+      "total_s": 560,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "imageSlowLoad",
+          "variant": "5sec"
+        },
+        {
+          "at_s": 380,
+          "flag": "imageSlowLoad",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "image-provider"
+        ],
+        "signal": "latency",
+        "note": "Prediction. frontend-proxy may also be reported as a site; that would count as an extra."
+      }
+    },
+    "email-leak": {
+      "description": "Documented blind spot: a memory leak in email. Traces see it weakly or not at all.",
+      "total_s": 700,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "emailMemoryLeak",
+          "variant": "1000x"
+        },
+        {
+          "at_s": 520,
+          "flag": "emailMemoryLeak",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": false,
+        "note": "Honest prediction: a traces-only build should not see a leak. If the container runs out of memory and restarts, silence could appear and that would be a surprise. Either way this is the blind-spot control, not a pass target."
+      }
+    },
+    "traffic-surge-payment": {
+      "description": "Peak-hour surge: the homepage flood flag multiplies traffic, and while the system is stretched payment starts failing 25% of charges. The surge is not a fault. Payment is fixed first, the surge ends later.",
+      "total_s": 680,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "loadGeneratorFloodHomepage",
+          "variant": "on"
+        },
+        {
+          "at_s": 290,
+          "flag": "paymentFailure",
+          "variant": "25%"
+        },
+        {
+          "at_s": 470,
+          "flag": "paymentFailure",
+          "variant": "off",
+          "reverts_step": 1
+        },
+        {
+          "at_s": 540,
+          "flag": "loadGeneratorFloodHomepage",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "payment"
+        ],
+        "top_change_step": 1,
+        "note": "Prediction, not sure: more traffic changes volume and latency at the frontend. The error site must still be payment and the surge must not outrank the payment change."
+      }
+    },
+    "catalog-ad-recommendation-night": {
+      "description": "A night shift incident in three acts: product-catalog gets slow (lock contention), 100 s later the ad service starts failing, then recommendation loses its cache. Fixed in reverse order.",
+      "total_s": 820,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "productCatalogLockContention",
+          "variant": "on"
+        },
+        {
+          "at_s": 300,
+          "flag": "adFailure",
+          "variant": "on"
+        },
+        {
+          "at_s": 380,
+          "flag": "recommendationCacheFailure",
+          "variant": "on"
+        },
+        {
+          "at_s": 500,
+          "flag": "recommendationCacheFailure",
+          "variant": "off",
+          "reverts_step": 2
+        },
+        {
+          "at_s": 560,
+          "flag": "adFailure",
+          "variant": "off",
+          "reverts_step": 1
+        },
+        {
+          "at_s": 620,
+          "flag": "productCatalogLockContention",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "product-catalog",
+          "ad"
+        ],
+        "note": "Prediction, not sure: recommendation cache failure may only cost latency and be missed. Target: product-catalog and ad found, every undo tied to its own flip."
+      }
+    },
+    "slow-burn-then-outage": {
+      "description": "A slow fault hides first (shipping 5 s slowdown for international orders), then a loud one hits (cart fails 100%) and drowns it. Cart is fixed, shipping stays slow to the end. Mixed severity in one window.",
+      "total_s": 740,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "intlShippingSlowdown",
+          "variant": "5sec"
+        },
+        {
+          "at_s": 360,
+          "flag": "cartFailure",
+          "variant": "100%"
+        },
+        {
+          "at_s": 520,
+          "flag": "cartFailure",
+          "variant": "off",
+          "reverts_step": 1
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "cart",
+          "shipping"
+        ],
+        "note": "Prediction, not sure: the loud cart outage is certain. Shipping is the hard half: a quiet latency fault that starts before the loud one and is never reverted."
+      }
+    },
+    "ad-cpu-saturation": {
+      "description": "The ad service burns CPU and answers slowly. Few services depend on it, so the harm is small and local: latency on one edge, no errors.",
+      "total_s": 560,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "adHighCpu",
+          "variant": "on"
+        },
+        {
+          "at_s": 400,
+          "flag": "adHighCpu",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "ad"
+        ],
+        "top_change_step": 0,
+        "revert": "confirmed",
+        "note": "Prediction, not sure: CPU burn may show as latency on ad or be too small to pass the noise rule."
+      }
+    },
+    "ad-errors-alone": {
+      "description": "The ad service starts failing (adFailure) with no other change. Frontend calls ad, so errors show on that edge.",
+      "total_s": 520,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "adFailure",
+          "variant": "on"
+        },
+        {
+          "at_s": 380,
+          "flag": "adFailure",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "ad"
+        ],
+        "top_change_step": 0,
+        "revert": "confirmed",
+        "note": "Prediction, not sure: if frontend hides ad errors, the error rate on the ad edge may be small."
+      }
+    },
+    "recommendation-cache-alone": {
+      "description": "Recommendation loses its cache and gets slower. A single quiet latency fault in a service that only the frontend calls.",
+      "total_s": 560,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "recommendationCacheFailure",
+          "variant": "on"
+        },
+        {
+          "at_s": 400,
+          "flag": "recommendationCacheFailure",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "recommendation"
+        ],
+        "top_change_step": 0,
+        "revert": "confirmed",
+        "note": "Prediction, not sure: the cache failure may cost memory more than time, which traces see weakly."
+      }
+    },
+    "cart-failure-alone": {
+      "description": "Cart fails every request. Cart is called by frontend and checkout, so both look broken. One cause in a different place than payment.",
+      "total_s": 520,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "cartFailure",
+          "variant": "100%"
+        },
+        {
+          "at_s": 380,
+          "flag": "cartFailure",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "cart"
+        ],
+        "top_change_step": 0,
+        "revert": "confirmed",
+        "note": "Prediction: this is the cart twin of payment-50 and should pass."
+      }
+    },
+    "black-friday-compound": {
+      "description": "A realistic bad hour: traffic surge, product-catalog lock contention, payment failing 50% after, a harmless GC flip and a browser-side slowdown as decoys. Recovery in three steps, not in reverse order.",
+      "total_s": 900,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "loadGeneratorFloodHomepage",
+          "variant": "on"
+        },
+        {
+          "at_s": 260,
+          "flag": "productCatalogLockContention",
+          "variant": "on"
+        },
+        {
+          "at_s": 330,
+          "flag": "adManualGc",
+          "variant": "on"
+        },
+        {
+          "at_s": 380,
+          "flag": "paymentFailure",
+          "variant": "50%"
+        },
+        {
+          "at_s": 430,
+          "flag": "webInteractionSlowdown",
+          "variant": "600k"
+        },
+        {
+          "at_s": 560,
+          "flag": "adManualGc",
+          "variant": "off",
+          "reverts_step": 2
+        },
+        {
+          "at_s": 620,
+          "flag": "paymentFailure",
+          "variant": "off",
+          "reverts_step": 3
+        },
+        {
+          "at_s": 680,
+          "flag": "productCatalogLockContention",
+          "variant": "off",
+          "reverts_step": 1
+        },
+        {
+          "at_s": 720,
+          "flag": "webInteractionSlowdown",
+          "variant": "off",
+          "reverts_step": 4
+        },
+        {
+          "at_s": 760,
+          "flag": "loadGeneratorFloodHomepage",
+          "variant": "off",
+          "reverts_step": 0
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "payment",
+          "product-catalog"
+        ],
+        "note": "Prediction, not sure: the two real faults are payment (errors) and product-catalog (latency). The surge, GC and browser flags are decoys and must not be reported as sites."
+      }
+    },
+    "creeping-two-fronts": {
+      "description": "Two slow degradations interleave: cart errors creep 10%, 25%, 50% while payment errors creep 25%, 75%. Fixes come in opposite order.",
+      "total_s": 860,
+      "steps": [
+        {
+          "at_s": 200,
+          "flag": "cartFailure",
+          "variant": "10%"
+        },
+        {
+          "at_s": 280,
+          "flag": "paymentFailure",
+          "variant": "25%"
+        },
+        {
+          "at_s": 360,
+          "flag": "cartFailure",
+          "variant": "25%"
+        },
+        {
+          "at_s": 440,
+          "flag": "paymentFailure",
+          "variant": "75%"
+        },
+        {
+          "at_s": 500,
+          "flag": "cartFailure",
+          "variant": "50%"
+        },
+        {
+          "at_s": 620,
+          "flag": "paymentFailure",
+          "variant": "off",
+          "reverts_step": 3
+        },
+        {
+          "at_s": 700,
+          "flag": "cartFailure",
+          "variant": "off",
+          "reverts_step": 4
+        }
+      ],
+      "expected": {
+        "incident": true,
+        "sites": [
+          "cart",
+          "payment"
+        ],
+        "note": "Prediction, not sure: separating two ramping error sources that share the checkout victim is hard; target is both sites found."
+      }
     }
   }
 }

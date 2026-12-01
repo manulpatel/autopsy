@@ -44,6 +44,65 @@ const t0wall = Date.now();
 const stamp = () => `[${String(Math.round((Date.now() - t0wall) / 1000)).padStart(5)}s]`;
 const log = (...a) => console.log(stamp(), ...a);
 
+// ---- Progress -------------------------------------------------------------------------
+// Time one scenario really takes: its own clock, the settle wait, and about 45 s for
+// starting the recorder, stopping it and analysing, plus the 20 s pause between scenarios.
+// This is an estimate for the ETA only. It never changes what is recorded.
+const OVERHEAD_S = 45 + 20;
+const cost = (scn) => scn.total_s + SETTLE_S + OVERHEAD_S;
+const prog = { names: [], costs: [], index: -1, scenarioStart: 0, finished: [], startedAt: Date.now() };
+const fmt = (s) => { s = Math.max(0, Math.round(s)); const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60); return h ? `${h}h${String(m).padStart(2, '0')}m` : `${m}m${String(s % 60).padStart(2, '0')}s`; };
+
+function progressSnapshot() {
+  const now = Date.now();
+  const total = prog.costs.reduce((a, b) => a + b, 0);
+  const doneCost = prog.costs.slice(0, Math.max(prog.index, 0)).reduce((a, b) => a + b, 0);
+  const inScn = prog.index >= 0 && prog.index < prog.names.length ? Math.min((now - prog.scenarioStart) / 1000, prog.costs[prog.index]) : 0;
+  const finished = prog.index >= prog.names.length;
+  const done = finished ? total : doneCost + inScn;
+  return {
+    updated_at: new Date(now).toISOString(),
+    finished,
+    scenario: prog.names[prog.index] ?? null,
+    scenario_number: Math.min(prog.index + 1, prog.names.length),
+    scenario_count: prog.names.length,
+    scenario_elapsed_s: Math.round(inScn),
+    scenario_expected_s: prog.costs[prog.index] ?? 0,
+    elapsed_s: Math.round((now - prog.startedAt) / 1000),
+    remaining_s: Math.round(Math.max(0, total - done)),
+    percent: total ? Math.round((100 * done) / total) : 100,
+    eta: new Date(now + Math.max(0, total - done) * 1000).toTimeString().slice(0, 5),
+    upcoming: prog.names.slice(prog.index + 1),
+    results: prog.finished,
+  };
+}
+
+function progressLine(p) {
+  const bar = '#'.repeat(Math.round(p.percent / 5)).padEnd(20, '.');
+  if (p.finished) return `[${bar}] 100%  all ${p.scenario_count} scenarios done in ${fmt(p.elapsed_s)}`;
+  return `[${bar}] ${String(p.percent).padStart(3)}%  scenario ${p.scenario_number}/${p.scenario_count} ${p.scenario} (${fmt(p.scenario_elapsed_s)} of about ${fmt(p.scenario_expected_s)})  left about ${fmt(p.remaining_s)}  done around ${p.eta}`;
+}
+
+let lastPrinted = 0;
+function progressTick() {
+  const p = progressSnapshot();
+  try { writeFileSync(path.join(OUT, 'progress.json'), JSON.stringify(p, null, 2)); } catch { /* the folder may not exist yet */ }
+  if (Date.now() - lastPrinted >= 60000 || p.finished) { lastPrinted = Date.now(); log('PROGRESS ' + progressLine(p)); }
+}
+
+/** `progress [dir]`: live view for a second terminal. Reads progress.json, redraws one line. */
+async function watchProgress(dir) {
+  const file = path.join(dir, 'progress.json');
+  for (;;) {
+    let line = 'waiting for the runner to start (no progress.json yet)';
+    try { line = progressLine(JSON.parse(readFileSync(file, 'utf8'))); } catch { /* not there yet */ }
+    process.stdout.write(`\r\x1b[K${line}`);
+    try { if (JSON.parse(readFileSync(file, 'utf8')).finished) break; } catch { /* keep waiting */ }
+    await sleep(3000);
+  }
+  process.stdout.write('\n');
+}
+
 async function getJson(url, ms = 4000) {
   const r = await fetch(url, { signal: AbortSignal.timeout(ms) });
   if (!r.ok) throw new Error(`${url} answered ${r.status}`);
@@ -203,16 +262,41 @@ export function evaluate(expected, stepIds, report, bundleText) {
   return checks;
 }
 
+/**
+ * When EXPECT_USERS is set, make sure the load generator really runs that many users before a
+ * scenario starts. A lost start request once left a batch at 100 users instead of 400.
+ */
+async function ensureLoad() {
+  const want = Number(process.env.EXPECT_USERS ?? 0);
+  if (!want) return;
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const stats = await getJson('http://localhost:8080/loadgen/stats/requests').catch(() => null);
+    if (stats && stats.user_count === want) return;
+    log(`WARNING load generator has ${stats?.user_count ?? '?'} users, wanted ${want}: asking again`);
+    await fetch('http://localhost:8080/loadgen/swarm', {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: `user_count=${want}&spawn_rate=5`,
+      signal: AbortSignal.timeout(10000),
+    }).catch(() => null);
+    await sleep(5000);
+  }
+  throw new Error(`the load generator would not run ${want} users`);
+}
+
 async function runOne(name, scn) {
   mkdirSync(OUT, { recursive: true });
   const outFile = path.join(OUT, `${name}.autopsy`);
   const logFile = path.join(OUT, `${name}.recorder.log`);
   writeFileSync(logFile, '');
   log(`=== ${name}: ${scn.description}`);
+  prog.index = prog.names.indexOf(name);
+  prog.scenarioStart = Date.now();
   // 1. Preconditions.
   const shop = await fetch(SHOP, { signal: AbortSignal.timeout(8000) }).catch(() => null);
   if (!shop || !shop.ok) throw new Error(`the shop does not answer at ${SHOP}`);
   if (!(await portIsFree())) throw new Error('something already listens on 127.0.0.1:4318 (stop that recorder first)');
+  await ensureLoad();
   if (process.env.FLAGD_FILE) throw new Error('FLAGD_FILE is set in this shell: the runner must edit the demo\'s real flag file. Unset it.');
   flagCommand(['reset']);
   if (!allFlagsOff()) throw new Error('could not switch every flag off');
@@ -385,17 +469,34 @@ async function main(argv) {
     reanalyze(dir, chosen, all);
     return;
   }
+  if (command === 'progress') {
+    await watchProgress(names[0] ?? OUT);
+    return;
+  }
   if (command !== 'run' || names.length === 0) {
-    console.error('usage: run-scenario.mjs list | run <name...|all> | reanalyze <dir> [name...]');
+    console.error('usage: run-scenario.mjs list | run <name...|all> | reanalyze <dir> [name...] | progress [dir]');
     process.exit(2);
   }
-  const chosen = names[0] === 'all' ? Object.keys(all) : names;
+  const chosen = names[0] === 'all' ? Object.keys(all).filter((n) => n !== 'smoke') : names;
   for (const n of chosen) if (!all[n]) throw new Error(`unknown scenario "${n}". Known: ${Object.keys(all).join(', ')}`);
   if (!existsSync(BIN)) throw new Error(`build the recorder first: cargo build --release -p autopsy-recorder (${BIN})`);
   mkdirSync(OUT, { recursive: true });
   const results = [];
+  prog.names = chosen;
+  prog.costs = chosen.map((n) => cost(all[n]));
+  prog.index = 0;
+  prog.scenarioStart = Date.now();
+  const ticker = setInterval(progressTick, 10000);
+  progressTick();
   let interrupted = false;
   process.on('SIGINT', () => { interrupted = true; log('interrupted: finishing this scenario cleanly, then stopping'); });
+  // SIGTERM means "stop now": the running scenario is abandoned, but the
+  // demo must never be left with a fault switched on.
+  process.on('SIGTERM', () => {
+    log('terminated: putting every flag back to off and quitting; the running scenario has no result');
+    try { flagCommand(['reset']); } catch (e) { log(`could not reset flags: ${e.message}`); }
+    process.exit(143);
+  });
   for (const [i, n] of chosen.entries()) {
     if (interrupted) break;
     try {
@@ -404,8 +505,14 @@ async function main(argv) {
       log(`ERROR in ${n}: ${error.message}`);
       results.push({ scenario: n, passed: 0, total: 1, checks: [{ name: 'run', ok: false, note: error.message }] });
     }
+    const last = results[results.length - 1];
+    prog.finished.push({ scenario: n, passed: last.passed, total: last.total });
+    log(`RESULT ${n}: ${last.passed}/${last.total} checks passed`);
     if (i < chosen.length - 1 && !interrupted) await sleep(20000); // let the system settle between runs
   }
+  clearInterval(ticker);
+  prog.index = prog.names.length;
+  progressTick();
   const md = ['| scenario | passed | misses |', '|---|---|---|', ...results.map(summaryLine), ''].join('\n');
   writeFileSync(path.join(OUT, 'summary.md'), md);
   console.log('\n' + md);
