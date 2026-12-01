@@ -181,3 +181,33 @@ pipeline") and one with a misspelled `queue_size`.
 
 Checked on 2026-11-29 against the demo's `compose.yaml`, `.env`, `Makefile` and
 collector config files, at demo commit `10b10b78` (2026-11-28).
+
+## What we measured about load (2026-12-01, Docker VM with 12 GB and 10 CPUs)
+Load generator users against what the shop and the collector did, one level at a time, all
+failure flags off:
+
+| Users | Requests/s | Shop front page (median) | Recorder rejections |
+|---|---|---|---|
+| 100 | 20 | 14 ms | 0 |
+| 200 | 44 | 14 ms | 0 |
+| 300 | 64 | 12 ms | 0 |
+| 400 | 86 | 12 ms | 0 |
+| 500 | 103 | 11 ms | 0 |
+| 600 | 122 | 11 ms | 0 |
+
+CPU stays low (about 21% of 10 cores at 300 users). The limits that matter are the memory
+caps of single containers (`frontend`, `prometheus`, `grafana` sat at 91 to 96% of their cap
+at 300 users), not the machine. Users are not requests: 600 users made only 122 requests a second.
+
+## Traps found while running scenarios
+- **Set the load and read it back.** The load generator starts at `LOCUST_USERS=100`. A single
+  request to raise it can be lost while the container starts, so ask `/loadgen/stats/requests`
+  for `user_count` until it matches. `user_count` is the number running now, so it climbs at the
+  spawn rate.
+- **`productCatalogFailure` is a targeting rule, not a plain switch.** It reads
+  `if product_id == OLJCESPC7Z then <variant> else off`. Changing `defaultVariant` alone has no
+  effect; `scripts/demo-flag.mjs` sets the rule too. The fault only hits that one product.
+- **`cartFailure` and `adFailure` are partial.** Even at 100% the cart error rate rose only to 7
+  to 10%, and ad to 8 to 13%. A detector that needs a large jump will not see them.
+- **Docker Desktop settings restart the engine** and stop every container. Change them before a
+  run, all at once.
