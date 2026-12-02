@@ -32,6 +32,9 @@ explained by an earlier break; one that goes quiet first stays a fault site; a l
 silent service stays a fault site; a cycle of silent services ends. Mutation check:
 removing the time order makes "goes quiet first" fail.
 
-## Open
-The recorder still records no edge from the Kafka producer to its consumers on the
-demo, although span links are read. To investigate with raw spans.
+## Root cause of the missing Kafka edges (found and fixed 2026-12-02)
+Raw spans (`crates/autopsy-recorder/examples/span_dump.rs`): the consumers' spans HAVE a
+parent, a local span of their own new trace, and a link to the producer. The recorder
+used the parent first, so no edge to the producer existed. It now uses the link for
+every CONSUMER span that has one. The engine rule stays: real systems always have some
+caller that is not traced.

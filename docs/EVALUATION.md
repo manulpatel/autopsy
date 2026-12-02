@@ -62,9 +62,11 @@ by the runner in each batch's `summary.md`.
   checkout, product-catalog), and `ad` slowing down after the "harmless" decoy flag
   `adManualGc`, which forces garbage collection and so is probably a real, small effect
   that the answer key did not expect (to verify).
-- **Kafka edges.** The recorder reads span links, but on the demo no edge from the
-  producer to its consumers was recorded. Spec 12 works around it in the engine; the
-  cause is still to find.
+- **Kafka edges (fixed after these batches).** In all the recordings above no edge from
+  checkout to its Kafka consumers exists: the consumers' spans have a local parent, and
+  the recorder used it instead of the link to the producer. Fixed on 2026-12-02 (a
+  2-minute live recording then had 294 and 298 such calls). The batches were recorded
+  before the fix; spec 12 handles the missing edges in the engine.
 - **Partial faults under 5 points.** The demo's `cartFailure` at 10% fails about 2 to
   6% of cart's requests; still missed. Spec 10 brought the bar from 15 points to 5.
 - **Slow tails.** Shipping answering some requests 5 s late (its 95th percentile went
