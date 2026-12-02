@@ -96,7 +96,7 @@ Limits of the several-culprit analysis:
 - Ramps, and jumps smaller than 10 percentage points, are not found as steps.
 - Two changes that land in the same window can be blamed for a joint step; the engine lists both and does not split it.
 - Interaction effects (two changes that only break things together) are not modelled.
-- The thresholds were first tuned on synthetic incidents, then checked on real recordings of the OpenTelemetry Demo. On those, faults that fail only 7 to 13% of requests (the demo's cart and ad faults) were missed by the 15-point error rule; slow tails need about 3 minutes of evidence; a fault inside a service that emits no spans (the demo's image provider) is invisible.
+- The thresholds were first tuned on synthetic incidents, then checked on real recordings of the OpenTelemetry Demo. On those, faults that fail only 7 to 13% of requests (the demo's cart and ad faults) were missed by the 15-point error rule; a second rule (spec 10: 5 points over 90 s, beats chance) now finds most of them, and faults under 5 points are still missed; slow tails need about 3 minutes of evidence; a fault inside a service that emits no spans (the demo's image provider) is invisible.
 - Revert evidence can be a coincidence: the service may have recovered for another reason at the same moment. It raises a suspect, it does not prove it.
 
 Limits of the recorder:

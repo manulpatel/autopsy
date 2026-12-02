@@ -42,12 +42,12 @@ Numbers are pooled over the period before the incident onset and from the onset 
 | 2023-11-14 22:20:00 UTC | onset | ads | ads affected: a service it calls failed; signal: latency (10 s bucket). |
 | 2023-11-14 22:20:00 UTC | onset | currency | currency broke on its own (fault site); signal: errors and latency (10 s bucket). |
 | 2023-11-14 22:20:00 UTC | step | currency | currency error rate 0.5% → 23.8% (+23.3 points), timed with chg-5 (10 s bucket). |
-| 2023-11-14 22:20:00 UTC | onset | payment | payment affected: a service it calls failed; signal: latency (10 s bucket). |
+| 2023-11-14 22:20:00 UTC | onset | gateway | gateway affected: a service it calls failed; signal: errors (10 s bucket). |
+| 2023-11-14 22:20:00 UTC | onset | payment | payment affected: a service it calls failed; signal: errors and latency (10 s bucket). |
 | 2023-11-14 22:21:05 UTC | change | chg-1 | deploy "deploy shipping+email" on email, shipping. Suspect #1 overall, score 571/1000, 45 s before onset. |
 | 2023-11-14 22:21:35 UTC | change | chg-4 | deploy "deploy checkout" on checkout. Not a suspect: it touches no service that broke on its own. |
 | 2023-11-14 22:21:40 UTC | onset | checkout | checkout affected: a service it calls failed; signal: errors and latency (10 s bucket). |
 | 2023-11-14 22:21:40 UTC | onset | frontend | frontend affected: a service it calls failed; signal: errors and latency (10 s bucket). |
-| 2023-11-14 22:21:40 UTC | onset | gateway | gateway affected: a service it calls failed; signal: errors and latency (10 s bucket). |
 | 2023-11-14 22:21:40 UTC | onset | shipping | shipping broke on its own (fault site); signal: errors and latency (10 s bucket). |
 | 2023-11-14 22:21:40 UTC | step | shipping | shipping error rate 0.7% → 40.0% (+39.3 points), timed with chg-1 (10 s bucket). |
 | 2023-11-14 22:22:03 UTC | change | chg-3 | feature flag "currency-fault: stage 2" on currency. Not a suspect: it came after its service broke. |
