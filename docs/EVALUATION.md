@@ -1,0 +1,104 @@
+# How often is Autopsy right? An evaluation on a real system
+
+Autopsy was run against the [OpenTelemetry Demo](https://github.com/open-telemetry/opentelemetry-demo),
+an online shop of about 20 services, with faults injected through the demo's own
+feature flags. This page reports what it got right and what it got wrong, misses included.
+
+## Method
+- **Recording:** one extra exporter in the demo's OpenTelemetry Collector sends a copy
+  of every trace to `autopsy-recorder` (`otel-demo-config/`). The demo itself is not
+  changed, apart from more memory for a few containers (`compose.autopsy.yaml`, each
+  change explained there).
+- **Changes:** the recorder's flag watcher reads the demo's flag file and records each
+  flip by itself. Nobody types the change in.
+- **Scenarios:** 28, in `scripts/scenarios.json`: single faults, faults in stages, a
+  flapping fault, faults that overlap, decoy changes, a wrong fix, a traffic surge, slow
+  faults, a silent Kafka consumer, a privacy check, and two known blind spots.
+- **Answers written first:** each scenario's expected answer (incident or not, which
+  services broke on their own, which change is the top suspect, whether the undo
+  worked) was committed before any run, and not edited afterwards.
+- **Runner:** `scripts/run-scenario.mjs` resets the flags, starts a fresh recorder, waits
+  for live traffic, flips flags at fixed seconds, stops the recorder, analyses the file
+  and compares with the answer. A recording with a gap in traffic or a flag flipped
+  more than 5 s late is marked INVALID and not scored.
+- **Load:** 100 simulated users (about 20 requests a second) and 400 users (about 86).
+- **Data discipline:** the engine change of spec 10 was tuned only on the 100-user
+  recordings and scored once on the 400-user recordings.
+
+## Results
+A "fault site" is a service that broke on its own (not just because something it calls
+broke). Counts are over the valid recordings: 26 at 100 users, 26 at 400 users.
+
+| Data | Engine | Real fault sites found | False fault sites |
+|---|---|---|---|
+| 100 users | before spec 10 | 9 of 29 | 28 |
+| 100 users | after spec 10 | 17 of 29 | 24 |
+| 400 users (not used for tuning) | before spec 10 | 14 of 31 | 54 |
+| 400 users (not used for tuning) | after spec 10 | 21 of 31 | 53 |
+
+Per scenario, with the engine that recorded them (before spec 10), all checks
+(incident, sites, top change, revert evidence, flag watcher):
+`99 of 153` checks at 100 users, `97 of 153` at 400 users. The full table is produced
+by the runner in each batch's `summary.md`.
+
+### What works
+- **The base case and its variants:** payment failing 50%, in stages, flapping on and
+  off, behind a decoy change, during a traffic surge, with a wrong fix in between: the
+  fault site, the top suspect and the revert evidence are right.
+- **Flag watcher:** every flip in every scenario was recorded by itself, with the
+  right undo links.
+- **Privacy:** with the demo writing raw card numbers into spans, no card number or
+  email reached a bundle.
+- **No false incident** on the healthy control recording.
+
+### What does not work (yet)
+- **Precision.** The engine reports too many fault sites. Most false ones are
+  consequences reported as causes: the Kafka consumers `accounting` and
+  `fraud-detection` go quiet when checkout stops sending orders, and `email` and
+  `quote` follow checkout. The engine treats "went quiet" as a fault of its own.
+- **Partial faults under 5 points.** The demo's `cartFailure` at 10% fails about 2 to
+  6% of cart's requests; still missed. Spec 10 brought the bar from 15 points to 5.
+- **Slow tails.** Shipping answering some requests 5 s late (its 95th percentile went
+  from 1.3 ms to 4.7 s) is not found: the tail rule needs about 3 minutes of evidence
+  and is deliberately the slowest to react.
+- **Blind spots of traces:** the image provider emits no spans, so a slow image is
+  invisible; a memory leak in `email` and CPU burn in `ad` barely change span timings.
+  These need metrics, which Autopsy does not ingest.
+
+## Load and capacity
+On one laptop (Docker VM with 12 GB and 10 CPUs):
+
+| Users | Requests a second | Shop front page (median) | Recorder refusals |
+|---|---|---|---|
+| 100 | 20 | 14 ms | 0 |
+| 400 | 86 | 12 ms | 0 |
+| 600 | 122 | 11 ms | 0 |
+| 800 | 165 | 12 ms | 0 |
+| 1000 | 177 | 20 ms | 0 |
+
+The demo saturates between 800 and 1000 users (throughput stops rising and the load
+generator's 95th percentile reaches 1.1 s). The recorder was never the limit.
+
+A synthetic flood straight into the recorder (`scripts/span-flood.sh`, 60 s per level):
+up to about 20,700 counted server spans a second, 0 requests refused, memory at most
+50 MiB. The flood generator saturated before the recorder did, so this is a lower
+bound, not the recorder's limit.
+
+## Bugs this evaluation found
+In the test harness: a flag whose rule ignored the value being edited (so one fault
+never turned on), a batch labelled 400 users that ran at 100 (a lost request), a health
+check that accepted a stopped shop. In the demo setup: a collector whose memory limiter
+stalled all data for 80 s, and services starved of memory before any fault. In
+Autopsy: the partial-fault rule (spec 10), Kafka consumers with no call edge (they are
+linked, not parented, to their producer), and a recording that was lost on SIGTERM.
+Each is fixed, and each fix is described in the commit that made it.
+
+## Honest limits of this evaluation
+- One machine, one demo, 28 scenarios. The numbers show behaviour, not a general
+  accuracy.
+- The expected answers for some scenarios were predictions about the demo's behaviour
+  that could not be checked beforehand; they are marked as predictions in
+  `scripts/scenarios.json`.
+- Four recordings were INVALID (gaps in traffic) and are not scored.
+- The 400-user recordings were looked at in summary (pass counts) before spec 10 was
+  frozen, though never used to tune it.

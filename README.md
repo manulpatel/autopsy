@@ -26,11 +26,12 @@ engine, running in your browser as WebAssembly, check every claim.
 - **Postmortem inside the bundle** (`autopsy-recorder attach`): one file carries the evidence and the checked AI claims.
 - **Tested on a real system**: the OpenTelemetry Demo (about 20 services), recorded through one extra Collector exporter (`otel-demo-config/`), with 28 failure scenarios whose expected answers were written before any run (`scripts/scenarios.json`, runner `scripts/run-scenario.mjs`).
 
+**How often it is right on a real system, misses included:** [`docs/EVALUATION.md`](docs/EVALUATION.md).
+
 ## Not built yet
 - The AI loop end to end with Kiro through MCP (the server is built; the recorded Kiro session is not done).
 - Rollback detection from versions (a version going back to an earlier one).
 - Deploy to GitHub Pages has not been run yet.
-- Published accuracy numbers on the real demo (the runs exist; the write-up does not).
 
 ## Try it
 ```bash
