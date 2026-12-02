@@ -211,3 +211,9 @@ at 300 users), not the machine. Users are not requests: 600 users made only 122 
   to 10%, and ad to 8 to 13%. A detector that needs a large jump will not see them.
 - **Docker Desktop settings restart the engine** and stop every container. Change them before a
   run, all at once.
+- **A recorder started late first receives a stale, gappy backlog.** While no recorder
+  listens, the collector queues up to 120 batches for our exporter and then drops new
+  data. Start the recorder BEFORE the thing you want to record, or receive and discard
+  for about 2 minutes first (`scripts/dropout-test.sh` does the latter). The recorder
+  already skips such stale spans when it chooses where a recording starts ,
+  but a drain keeps the first minutes clean.

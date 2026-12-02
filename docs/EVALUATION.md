@@ -89,6 +89,13 @@ by the runner in each batch's `summary.md`.
   saw 784 calls per 10 s (772 before), 0.8% failing. The engine reported "telemetry
   dropout" and no incident.
 
+- **The callers' view needs enough calls.** Telling a dropout from an outage (spec 13)
+  needs at least 20 caller-side calls in the normal period and a steady rate. `quote`,
+  the original case, has one caller (`shipping`) that calls it in bursts minutes apart,
+  so it cannot be judged either way and keeps being reported from its own spans. In one
+  recording its caller-side calls were also missing for the whole normal period; the
+  cause is not known (to verify with a live rerun).
+
 ## Load and capacity
 On one laptop (Docker VM with 12 GB and 10 CPUs):
 
