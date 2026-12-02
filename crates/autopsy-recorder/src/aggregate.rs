@@ -55,7 +55,8 @@ pub struct Observation {
     pub trace_id: [u8; 16],
     pub span_id: [u8; 8],
     pub parent_span_id: Option<[u8; 8]>,
-    /// For a CONSUMER span with no parent: the producer span it is linked to, as
+    /// For a CONSUMER span: the producer span it is linked to (used even when the span also
+    /// has a local parent, see `count`), as
     /// (trace id, span id). OpenTelemetry's messaging convention starts a NEW trace for each
     /// consumed message and LINKS it to the producer instead of making it a child (measured
     /// on the real demo: `accounting`'s "receive orders" span has `links=1` and no parent),
@@ -357,11 +358,15 @@ impl Aggregator {
                 traces.pop_last();
             }
         }
-        // The caller is the parent in the same trace, or, for a consumer that has no
-        // parent, the producer it is linked to (in another trace).
-        let parent_key: SpanKey = match (span.parent_span_id, span.link) {
-            (Some(parent_id), _) => (key.0, parent_id),
-            (None, Some(linked)) if span.kind == Kind::Consumer => linked,
+        // The caller is the parent in the same trace; for a message consumer, the producer
+        // it is linked to wins. Measured on the real demo (2026-12-02, raw spans dumped with
+        // `examples/span_dump.rs`): `accounting`'s "receive orders" and fraud-detection's
+        // "process orders" HAVE a parent, but it is a local span of their own new trace
+        // (the receive loop), and the producer is only reachable through the link. Using
+        // the parent first gave no checkout -> consumer edge at all.
+        let parent_key: SpanKey = match (span.kind, span.link, span.parent_span_id) {
+            (Kind::Consumer, Some(linked), _) => linked,
+            (_, _, Some(parent_id)) => (key.0, parent_id),
             _ => return,
         };
         match self.index.get(&parent_key).cloned() {
@@ -977,18 +982,23 @@ mod tests {
     }
 
     #[test]
-    fn only_a_consumer_without_a_parent_uses_its_link() {
+    fn only_a_consumer_uses_its_link_and_it_wins_over_a_local_parent() {
         // A SERVER span with a stray link: not a message consumer, so no edge from the link.
         let (producer, server) = producer_and_consumer(Kind::Server, 5, 6);
         let mut agg = Aggregator::new(Limits::default());
         agg.ingest(NOW, vec![producer, server, tick()]);
         assert_eq!(edge_count(&agg), 0);
-        // A consumer that HAS a parent uses the parent, not the link.
+        // A consumer that ALSO has a parent (a local receive span, as on the real demo)
+        // still uses its link: the producer is its caller.
         let (producer, mut consumer) = producer_and_consumer(Kind::Consumer, 5, 6);
-        consumer.parent_span_id = Some([77; 8]); // a parent that is never seen
+        consumer.parent_span_id = Some([77; 8]); // a local parent that is never an edge
         let mut agg = Aggregator::new(Limits::default());
         agg.ingest(NOW, vec![producer, consumer, tick()]);
-        assert_eq!(edge_count(&agg), 0, "the unseen parent wins over the link");
+        assert_eq!(
+            edge_count(&agg),
+            1,
+            "the link to the producer wins over a local parent"
+        );
     }
 
     #[test]
