@@ -78,8 +78,8 @@ by the runner in each batch's `summary.md`.
   slow image is invisible to server-side traces; a memory leak in `email` and CPU burn in `ad` barely change span timings.
   These need metrics, which Autopsy does not ingest.
 
-- **A telemetry dropout looks like an outage.** In a later real recording (the viewer's
-  first sample), `quote` is reported as broken first, 3.5 minutes before the payment
+- **A telemetry dropout looks like an outage.** In an earlier real recording (since replaced
+  in the viewer by a clean one), `quote` is reported as broken first, 3.5 minutes before the payment
   fault: its spans stopped reaching the recorder (126 requests before, 1 after), while
   its own log shows it kept answering every request. From traces alone, "the service went
   quiet" and "its telemetry went quiet" look the same. Telling them apart needs the

@@ -1,7 +1,7 @@
-{"title":"Checkout outage (written from memory the next day)","claims":[
+{"title":"Payment outage (corrected against the evidence)","claims":[
  {"text":"payment is where the incident started.","check":{"type":"root_cause","service":"payment"}},
- {"text":"payment's error rate was about 25.7% after the incident began.","check":{"type":"error_rate","service":"payment","phase":"after","per_mille":257,"tolerance_per_mille":20}},
- {"text":"payment started failing at unix time 1796195960.","check":{"type":"onset","service":"payment","at_unix_secs":1796195960,"tolerance_secs":10}},
+ {"text":"payment's error rate was about 22.4% after the incident began.","check":{"type":"error_rate","service":"payment","phase":"after","per_mille":224,"tolerance_per_mille":20}},
+ {"text":"payment started failing at unix time 1796231430.","check":{"type":"onset","service":"payment","at_unix_secs":1796231430,"tolerance_secs":10}},
  {"text":"chg-1 is the most likely cause of the incident.","check":{"type":"top_change","change_id":"chg-1"}},
  {"text":"payment recovered after chg-1 was undone.","check":{"type":"recovered_after_revert","change_id":"chg-1"}}
 ]}

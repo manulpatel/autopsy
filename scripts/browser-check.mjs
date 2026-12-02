@@ -205,7 +205,7 @@ await evaluate(`[...document.querySelectorAll('button')].find((b) => b.innerText
 await waitFor(`document.body.innerText.includes('CAUSE OF FAILURE')`, 'real sample verdict');
 const real = JSON.parse(await evaluate(`JSON.stringify({
   file: document.body.innerText.includes('real-payment-failure.autopsy'),
-  payment: [...document.querySelectorAll('.site-group')].some((g) => g.innerText.includes('payment')),
+  payment: document.body.innerText.includes('payment broke at'),
   flag: document.body.innerText.includes('paymentFailure'),
 })`));
 console.log('real sample:', JSON.stringify(real));
