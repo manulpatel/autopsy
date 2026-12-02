@@ -85,8 +85,8 @@ describe('summary', () => {
     const file = new URL('../public/samples/real-payment-failure.autopsy', import.meta.url);
     const bundle = JSON.parse(gunzipSync(readFileSync(file)).toString()) as BundleJson;
     const all = beats(seriesOf(bundle, 'payment'), 0);
-    expect(summary('payment', all, 0, 1796195960)).toBe(
-      'payment error rate: normal 0.0%, peak 77.7% at 07:19:30 UTC, onset 07:19:20 UTC.',
+    expect(summary('payment', all, 0, 1796231430)).toBe(
+      'payment error rate: normal 0.0%, peak 70.0% at 17:12:10 UTC, onset 17:10:30 UTC.',
     );
     expect(all.some((b) => b.health === 'bad')).toBe(true);
   });
