@@ -33,7 +33,7 @@ export function HowToRead() {
         </li>
         <li>
           <strong>Service map:</strong> arrows point from caller to callee, and a red ROOT tag marks a service
-          that broke on its own. Drag the time slider to replay the incident. Green ticks are changes that
+          that broke on its own. Drag the time slider to replay the incident. Brass ticks are changes that
           could be the cause.
         </li>
         <li>

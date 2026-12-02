@@ -8,7 +8,7 @@ recorder processes, Docker, `/tmp/autopsy/` or `opentelemetry-demo/`.
 
 Order is by value: if time runs out, tasks 1–4 alone give the new look and the hero.
 
-- [ ] 1. Foundation
+- [x] 1. Foundation
   - Create `.kiro/steering/visual-design.md` from design Appendix A.
   - Install the three font packages (design §3.2), import the five files in
     `main.tsx`, confirm the file names exist and the woff2 total stays under 120 KB.

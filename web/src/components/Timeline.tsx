@@ -79,7 +79,7 @@ export function Timeline({ bundle, report, service, index, onIndex }: Props) {
         aria-label="Move through time"
       />
       <p className="hint">
-        Green ticks are changes that could be the cause. Grey ticks are changes that could not.
+        Brass ticks are changes that could be the cause. Grey ticks are changes that could not.
         Hover a tick for details.
       </p>
     </div>
