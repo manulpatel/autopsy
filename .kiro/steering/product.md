@@ -61,4 +61,6 @@ Backend/SRE engineers writing postmortems, and anyone who needs to share one
 incident's evidence without sharing production access.
 
 ## Look
-Light Frankenstein theming in the UI ("autopsy report", stitched panels). The theme must never hide the evidence.
+A calm instrument for engineers. Identity comes from the name and the logo, not from a
+theme: no theme words, no decoration. The answer and the evidence come first
+(`docs/DESIGN.md`).

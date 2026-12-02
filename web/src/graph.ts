@@ -15,11 +15,13 @@ export interface Layout {
   height: number;
 }
 
-export const NODE_W = 132;
-export const NODE_H = 46;
-const COL_GAP = 210;
-const ROW_GAP = 76;
-const PAD = 24;
+export const NODE_W = 140;
+export const NODE_H = 40;
+// Gaps chosen so the 17-service demo fits about 1000 x 560 units: drawn 900 px wide, the
+// 12-unit node text stays about 11 px.
+const COL_GAP = 196;
+const ROW_GAP = 56;
+const PAD = 16;
 
 /** Unique, sorted caller -> callee pairs. */
 export function uniqueEdges(bundle: BundleJson): { from: string; to: string }[] {
@@ -149,4 +151,17 @@ export function revertText(e: RevertEvidence): string | null {
 /** The sites in the order the viewer groups them, only when there are at least two. */
 export function groupedSites(report: Report): FaultSite[] | null {
   return report.sites.length >= 2 ? report.sites : null;
+}
+
+/**
+ * Engine and bundle text, made easier to read: `unix 1796231430` gains its clock time
+ * (`17:10:30 UTC (unix 1796231430)`), and ` -> ` becomes ` → `.
+ *
+ * Only for text the engine or the bundle wrote. Never apply it to an AI sentence: the
+ * wording check compares that sentence as written.
+ */
+export function readable(text: string): string {
+  return text
+    .replace(/\bunix (?:time )?(\d{9,11})\b/g, (_, secs: string) => `${clock(Number(secs))} UTC (unix ${secs})`)
+    .replace(/ -> /g, ' → ');
 }

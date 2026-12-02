@@ -88,8 +88,22 @@ const typeIntoTextarea = (text) => evaluate(`(() => {
   set.call(t, ${JSON.stringify(text)});
   t.dispatchEvent(new Event('input', { bubbles: true }));
 })()`);
+// Open a shipped case from the landing page by the start of its name, then pick a
+// postmortem in the case's switch ('None' clears it).
+const openCase = async (name, postmortem) => {
+  await waitFor(`[...document.querySelectorAll('button')].some((b) => (b.getAttribute('aria-label') ?? '').startsWith(${JSON.stringify('Open ' + name)}))`, `case ${name}`);
+  await evaluate(`[...document.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') ?? '').startsWith(${JSON.stringify('Open ' + name)})).click()`);
+  await waitFor(`!!document.querySelector('.switch')`, 'postmortem switch');
+  await waitFor(`[...document.querySelectorAll('.switch button')].some((b) => b.innerText.trim() === ${JSON.stringify(postmortem)})`, `switch ${postmortem}`);
+  await evaluate(`[...document.querySelectorAll('.switch button')].find((b) => b.innerText.trim() === ${JSON.stringify(postmortem)}).click()`);
+  await sleep(150);
+};
 const state = async () => JSON.parse(await evaluate(`JSON.stringify({
-  tally: [...document.querySelectorAll('.tally .pill')].map((p) => p.innerText),
+  // The page hides zero counts; data-tally holds all four (supported, contradicted, unverifiable, wording).
+  tally: (() => {
+    const n = (document.querySelector('.tally')?.dataset.tally ?? '').split(',').map(Number);
+    return n.length < 4 ? [] : [n[0] + ' supported', n[1] + ' contradicted', n[2] + ' unverifiable', n[3] + ' wording mismatch' + (n[3] === 1 ? '' : 'es')];
+  })(),
   badges: [...document.querySelectorAll('.claim .badge:not(.wording)')].map((b) => b.innerText),
   mismatches: document.querySelectorAll('.wording-mismatch').length,
   misworded: document.querySelectorAll('.claim.misworded').length,
@@ -103,7 +117,7 @@ await waitFor(`document.body.innerText.includes('engine ready')`, 'engine');
 console.log('engine:', await evaluate(`document.querySelector('.engine').innerText`));
 
 // 1. The wording-lie sample: right checks, wrong sentences.
-await clickButton('Right checks, wrong sentences');
+await openCase('Shop outage', 'Wrong sentences');
 await waitFor(`document.querySelectorAll('.claim').length > 0`, 'claims');
 const lie = await state();
 console.log('wording-lie:', JSON.stringify(lie));
@@ -124,9 +138,9 @@ console.log('one broken sentence:', JSON.stringify(one));
 await shot('one-broken');
 
 // 4. A tampered postmortem: false checks are contradicted, sentences still agree with them.
-await evaluate(`document.querySelector('.verdict button.link')?.click()`);
-await waitFor(`[...document.querySelectorAll('button')].some((b) => b.innerText.includes('false claims'))`, 'sample list');
-await clickButton('Postmortem with false claims');
+await evaluate(`document.querySelector('button.back')?.click()`);
+await waitFor(`!!document.querySelector('.sample-list')`, 'back on the landing page');
+await openCase('Shop outage', 'False claims');
 await waitFor(`document.querySelectorAll('.claim').length > 0`, 'claims');
 const tampered = await state();
 console.log('tampered:', JSON.stringify(tampered));
@@ -134,15 +148,16 @@ console.log('tampered:', JSON.stringify(tampered));
 // 5. The complex sample: two culprits, grouped suspects, revert evidence, steps.
 await send('Page.navigate', { url: BASE_URL });
 await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (again)');
-await evaluate(`(() => {
-  const all = [...document.querySelectorAll('button')].filter((x) => x.innerText.trim() === 'Postmortem with true claims');
-  all[all.length - 1].click();
-})()`);
+await openCase('Complex outage', 'True claims');
 await waitFor(`document.querySelectorAll('.claim').length > 0`, 'complex claims');
 const complex = JSON.parse(await evaluate(`JSON.stringify({
   groups: document.querySelectorAll('.site-group').length,
   reverts: [...document.querySelectorAll('.revert')].map((r) => r.innerText),
-  tally: [...document.querySelectorAll('.tally .pill')].map((p) => p.innerText),
+  // The page hides zero counts; data-tally holds all four (supported, contradicted, unverifiable, wording).
+  tally: (() => {
+    const n = (document.querySelector('.tally')?.dataset.tally ?? '').split(',').map(Number);
+    return n.length < 4 ? [] : [n[0] + ' supported', n[1] + ' contradicted', n[2] + ' unverifiable', n[3] + ' wording mismatch' + (n[3] === 1 ? '' : 'es')];
+  })(),
   mismatches: document.querySelectorAll('.wording-mismatch').length,
   headline: document.querySelector('.verdict')?.innerText ?? '',
 })`));
@@ -151,7 +166,7 @@ console.log('complex:', JSON.stringify(complex));
 const r8 = JSON.parse(await evaluate(`JSON.stringify({
   claims: document.querySelectorAll('.claim').length,
   assertions: document.querySelectorAll('.claim .assertion').length,
-  firstType: document.querySelector('.claim .assertion-type')?.innerText ?? '',
+  firstType: document.querySelector('.claim .assertion-type')?.textContent ?? '',
   template: document.querySelector('.trace-template input')?.value ?? '',
   links: [...document.querySelectorAll('.traces a')].map((a) => a.href),
 })`));
@@ -201,8 +216,8 @@ console.log('console problems:', problems.length ? problems : 'none');
 // 7. The real recording (first sample): opens, and the payment fault is shown.
 await send('Page.navigate', { url: BASE_URL });
 await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (real sample)');
-await evaluate(`[...document.querySelectorAll('button')].find((b) => b.innerText.trim() === 'Open bundle only').click()`);
-await waitFor(`document.body.innerText.includes('CAUSE OF FAILURE')`, 'real sample verdict');
+await openCase('OpenTelemetry Demo', 'None');
+await waitFor(`!!document.querySelector('.verdict-text')`, 'real sample verdict');
 const real = JSON.parse(await evaluate(`JSON.stringify({
   file: document.body.innerText.includes('real-payment-failure.autopsy'),
   payment: document.body.innerText.includes('payment broke at'),
@@ -214,13 +229,13 @@ await shot('real-sample');
 const tallyOf = async (label) => {
   await send('Page.navigate', { url: BASE_URL });
   await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (kiro)');
-  await clickButton(label);
+  await openCase('OpenTelemetry Demo', label);
   await waitFor(`document.querySelectorAll('.claim').length > 0`, 'kiro claims');
   return (await state()).tally;
 };
-const kiro = await tallyOf('Written by Kiro through MCP (10 claims)');
-const memory = await tallyOf('Draft written from memory (before checking)');
-const corrected = await tallyOf('The same draft, corrected by Kiro');
+const kiro = await tallyOf("Kiro's postmortem");
+const memory = await tallyOf('Draft from memory');
+const corrected = await tallyOf('Draft corrected by Kiro');
 console.log('kiro:', JSON.stringify({ kiro, memory, corrected }));
 await shot('kiro-corrected');
 // 9. The landing page: the hero explains the product and opens the best example in one click.
@@ -230,7 +245,6 @@ await waitFor(`[...document.querySelectorAll('button')].some((b) => b.innerText.
 const landing = JSON.parse(await evaluate(`JSON.stringify({
   hero: document.querySelector('.hero h2')?.innerText ?? '',
   steps: document.querySelectorAll('.step').length,
-  parts: document.querySelectorAll('.parts li').length,
   tags: [...document.querySelectorAll('.sample .tag')].map((t) => t.innerText),
   skip: !!document.querySelector('a.skip'),
 })`));
@@ -239,8 +253,8 @@ await shot('landing');
 await clickButton('Watch a wrong claim get caught');
 await waitFor(`document.querySelectorAll('.claim').length > 0`, 'hero: wrong claim');
 const heroWrong = (await state()).tally;
-const legend = await evaluate(`!!document.querySelector('.howto summary')`);
-console.log('hero click:', JSON.stringify({ heroWrong, legend }));
+const firstBadge = await evaluate(`document.querySelector('.claim .badge')?.innerText ?? ''`);
+console.log('hero click:', JSON.stringify({ heroWrong, firstBadge }));
 // 10. A phone-sized screen: no sideways scrolling on the landing page or on a case file.
 await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
 await send('Page.navigate', { url: BASE_URL });
@@ -260,7 +274,7 @@ await shot('mobile-case');
 console.log('phone:', JSON.stringify({ phoneLanding, phoneCase }));
 await send('Emulation.clearDeviceMetricsOverride');
 
-// ===== Spec 14 checks (the forensic look). Appended: none of the checks above changed. =====
+// ===== Checks of the drawn parts, motion, fonts and narrow screens. =====
 const viewportShot = async (name) => {
   const r = await send('Page.captureScreenshot', { format: 'png' });
   writeFileSync(`${OUT}/${name}.png`, Buffer.from(r.result.data, 'base64'));
@@ -272,29 +286,28 @@ await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (speci
 await waitFor(`document.querySelectorAll('.specimen svg .node').length > 0`, 'specimen drawn');
 const specimen = JSON.parse(await evaluate(`JSON.stringify({
   nodes: document.querySelectorAll('.specimen svg .node').length,
-  facts: parseInt(document.querySelector('.facts dt')?.innerText ?? '0', 10),
   root: [...document.querySelectorAll('.specimen .root-tag-text')].map((t) => t.textContent),
   caption: document.querySelector('.specimen-caption')?.innerText ?? '',
   hidden: document.querySelector('.specimen')?.getAttribute('aria-hidden'),
-  heartbeat: document.querySelectorAll('.specimen .beat-bad').length,
+  bars: document.querySelectorAll('.specimen rect.bar.bad').length,
 })`));
 console.log('specimen:', JSON.stringify(specimen));
 await sleep(800);
 await viewportShot('landing-viewport');
-// 12. The heartbeat in a case file: payment's bad beats and its text alternative.
+// 12. The error-rate chart in a case: payment's red bars and its text alternative.
 await clickButton('Open the real incident');
-await waitFor(`document.querySelectorAll('.claim').length > 0`, 'case file (vitals)');
+await waitFor(`document.querySelectorAll('.claim').length > 0`, 'case (chart)');
 await evaluate(`[...document.querySelectorAll('.node')].find((g) => g.textContent.startsWith('payment')).dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
-await waitFor(`document.querySelector('.vitals')?.getAttribute('aria-label')?.startsWith('payment')`, 'payment vitals');
-const vitals = JSON.parse(await evaluate(`JSON.stringify({
-  bad: document.querySelectorAll('.vitals path.beat-bad').length,
-  label: document.querySelector('.vitals')?.getAttribute('aria-label') ?? '',
-  tag: document.querySelector('.toe-tag')?.innerText ?? '',
+await waitFor(`document.querySelector('.chart-case')?.getAttribute('aria-label')?.startsWith('payment')`, 'payment chart');
+const chart = JSON.parse(await evaluate(`JSON.stringify({
+  bad: document.querySelectorAll('.chart-case rect.bar.bad').length,
+  label: document.querySelector('.chart-case')?.getAttribute('aria-label') ?? '',
+  file: document.querySelector('.file-name')?.innerText ?? '',
   onset: document.querySelector('.onset-row')?.innerText ?? '',
-  stamps: document.querySelectorAll('.claim .badge:not(.wording)').length,
-  exhibits: [...document.querySelectorAll('.panel-label')].map((p) => p.innerText.split(' ')[0] + ' ' + p.innerText.split(' ')[1]),
+  badges: document.querySelectorAll('.claim .badge:not(.wording)').length,
+  panels: [...document.querySelectorAll('.panel-head h2')].map((h) => h.innerText.split('\\n')[0]),
 })`));
-console.log('vitals:', JSON.stringify(vitals));
+console.log('chart:', JSON.stringify(chart));
 // 13. Reduced motion: the replay holds one frame and nothing animates.
 await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
 await send('Page.navigate', { url: BASE_URL });
@@ -304,9 +317,7 @@ const head1 = await evaluate(`document.querySelector('.specimen .playhead')?.get
 await sleep(1200);
 const reduced = JSON.parse(await evaluate(`JSON.stringify({
   head2: document.querySelector('.specimen .playhead')?.getAttribute('x1'),
-  edgeAnimations: [...document.querySelectorAll('.edge')].flatMap((e) => e.getAnimations()).length,
-  sweep: document.querySelectorAll('.sweep').length,
-  animatedDots: document.getAnimations().length,
+  animations: document.getAnimations().length,
 })`));
 console.log('reduced motion:', JSON.stringify({ head1, ...reduced }));
 await send('Emulation.setEmulatedMedia', { features: [] });
@@ -315,10 +326,10 @@ await send('Page.navigate', { url: BASE_URL });
 await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (fonts)');
 const fonts = JSON.parse(await evaluate(`(async () => {
   await document.fonts.ready;
-  await document.fonts.load('700 20px "Barlow Condensed"');
+  await document.fonts.load('400 14px "IBM Plex Sans"');
   await document.fonts.load('400 14px "IBM Plex Mono"');
   return JSON.stringify({
-    display: document.fonts.check('700 20px "Barlow Condensed"'),
+    text: document.fonts.check('400 14px "IBM Plex Sans"'),
     mono: document.fonts.check('400 14px "IBM Plex Mono"'),
   });
 })()`));
@@ -332,7 +343,7 @@ await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (360)'
 await waitFor(`document.querySelectorAll('.specimen svg .node').length > 0`, 'specimen (360)');
 const narrowLanding = await evaluate(`document.documentElement.scrollWidth`);
 await clickButton('Open the real incident');
-await waitFor(`document.querySelectorAll('.claim').length > 0`, 'case file (360)');
+await waitFor(`document.querySelectorAll('.claim').length > 0`, 'case (360)');
 const narrowCase = await evaluate(`document.documentElement.scrollWidth`);
 console.log('phone 360:', JSON.stringify({ narrowLanding, narrowCase }));
 await send('Emulation.clearDeviceMetricsOverride');
@@ -351,24 +362,24 @@ expect(md.href === 'blob:' && md.download === 'complex-outage.md', 'markdown: "D
 expect(md.starts === '# Autopsy incident report\n' && md.tally, 'markdown: the downloaded text is the engine report with the claims tally');
 expect(/Copied|Download \.md/.test(md.status), 'markdown: the copy reports its outcome (copied, or a fallback message)');
 expect(copied.status.startsWith('Copied') && copied.same, 'markdown: with permission, the clipboard holds exactly the downloaded text');
-expect(r8.claims > 0 && r8.assertions === r8.claims && r8.firstType.length > 0, 'R8: every claim shows its structured assertion');
+expect(r8.claims > 0 && r8.assertions === r8.claims && r8.firstType.length > 0, 'every claim carries its structured assertion (open on click when supported)');
 expect(r8.template.includes('{trace_id}') && r8.links.length > 0 && r8.links.every((h) => /^http:\/\/localhost:8080\/jaeger\/ui\/trace\/[0-9a-f]{32}$/.test(h)), 'R8: example traces link through the template');
 expect(real.file && real.payment && real.flag, 'real sample: opens, payment is a fault site, the flag flip is shown');
 expect(kiro[0] === '10 supported' && kiro[1] === '0 contradicted', 'kiro: its 10 claims are all supported');
 expect(memory[1] === '3 contradicted' && memory[2] === '1 unverifiable', 'from-memory draft: 3 contradicted, 1 unverifiable');
 expect(corrected[0] === '5 supported' && corrected[1] === '0 contradicted', 'corrected by kiro: 5 supported');
-expect(landing.hero.includes('Is it true') && landing.steps === 3 && landing.parts === 6 && landing.skip, 'landing: hero, 3 steps, 6 parts, skip link');
+expect(landing.hero.includes('Is it true') && landing.steps === 3 && landing.skip, 'landing: hero, 3 steps, skip link');
 expect(landing.tags[0] === 'REAL RECORDING' && landing.tags.includes('SYNTHETIC'), 'landing: samples are tagged real or synthetic');
-expect(heroWrong[1] === '3 contradicted' && legend === true, 'landing: one click shows 3 contradicted claims and the legend');
+expect(heroWrong[1] === '3 contradicted' && firstBadge === 'Contradicted', 'landing: one click shows 3 contradicted claims, the first one on top');
 expect(phoneLanding.w <= phoneLanding.vw && phoneCase.w <= phoneCase.vw, 'phone: no sideways scrolling on the landing page or a case file');
-expect(specimen.nodes > 0 && specimen.nodes === specimen.facts, 'specimen: one node per service in the file, and the facts strip counts the same services');
+expect(specimen.nodes === 17, 'specimen: one node per service in the real recording (17)');
 expect(specimen.root.includes('ROOT') && specimen.caption.includes('payment') && specimen.hidden === 'true', 'specimen: a ROOT tag, a caption naming payment, the drawing hidden from screen readers');
-expect(specimen.heartbeat > 0, 'specimen: the heartbeat shows red beats for the fault');
-expect(vitals.bad > 0 && vitals.label.startsWith('payment') && vitals.label.includes('peak'), 'vitals: payment has red beats and a text alternative with its peak');
-expect(vitals.tag === 'real-payment-failure.autopsy' && vitals.onset.startsWith('ONSET (TIME OF DEATH)'), 'case header: toe tag with the file name and the onset row');
-expect(vitals.stamps === 10 && vitals.exhibits.some((e) => e.startsWith('EXHIBIT 04')), 'case view: ten verdict stamps and the exhibit labels');
-expect(head1 !== null && head1 === reduced.head2 && reduced.edgeAnimations === 0 && reduced.sweep === 0, 'reduced motion: the replay holds one frame, no edge moves, no sweep');
-expect(fonts.display && fonts.mono, 'fonts: Barlow Condensed and IBM Plex Mono are loaded');
+expect(specimen.bars > 0, 'specimen: the chart shows red bars for the fault');
+expect(chart.bad > 0 && chart.label.startsWith('payment') && chart.label.includes('peak'), 'chart: payment has red bars and a text alternative with its peak');
+expect(chart.file === 'real-payment-failure.autopsy' && chart.onset.startsWith('Onset 17:10:30'), 'case header: the file name and the onset');
+expect(chart.badges === 10 && ['Postmortem claims', 'Suspect changes', 'Service map'].every((t) => chart.panels.includes(t)), 'case view: ten verdicts and the main panels');
+expect(head1 !== null && head1 === reduced.head2 && reduced.animations === 0, 'reduced motion: the replay holds one frame and nothing animates');
+expect(fonts.text && fonts.mono, 'fonts: IBM Plex Sans and IBM Plex Mono are loaded');
 expect(foreign.length === 0, 'network: no request leaves the site (fonts are bundled)');
 expect(narrowLanding <= 360 && narrowCase <= 360, 'phone 360: no sideways scrolling on the landing page or a case file');
 expect(problems.length === 0, 'no console errors');

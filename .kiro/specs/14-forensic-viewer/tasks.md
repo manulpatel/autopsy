@@ -1,5 +1,7 @@
 # Tasks: 14 — The forensic viewer
 
+> **Superseded on 2026-12-03 by spec 15 (`../15-quiet-viewer/`).** The look described here was built, then replaced: it read as a template and hid the answer. Kept as a record of what was tried.
+
 Read `design.md` §0, §1 and §10 before task 1. Each task ends with, from `web/`:
 `npm test`, `npm run build`, `npx vite preview --port 4173` in the background, then
 `node ../scripts/browser-check.mjs`, a look at the screenshots in `/tmp/autopsy-check`,

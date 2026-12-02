@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import { assertionOf, claimsOf, tally } from '../claims';
+import { readable } from '../graph';
 import type { ClaimResult, ClaimStatus } from '../types';
 
 interface Props {
@@ -7,102 +8,132 @@ interface Props {
   onText: (text: string) => void;
   results: ClaimResult[] | null;
   error: string | null;
+  /** Postmortems shipped next to this case: a switch above the claims. */
+  available: { label: string; file: string }[];
+  /** The shipped postmortem now in the box, or null (none, or edited by hand). */
+  active: string | null;
+  /** Load a shipped postmortem; null clears the box. */
+  onLoad: (file: string | null) => void;
 }
 
 /** What each verdict means, for a reader who has not seen this page before (hover or focus). */
 const MEANING: Record<ClaimStatus, string> = {
-  supported: 'The engine checked this claim against the bundle and the bundle agrees.',
-  contradicted: 'The engine checked this claim against the bundle and the bundle disagrees. The real numbers are below.',
-  unverifiable: 'The bundle does not hold what is needed to check this claim, so it counts for nothing.',
-};
-const LABEL: Record<ClaimStatus, string> = {
-  supported: 'SUPPORTED',
-  contradicted: 'CONTRADICTED',
-  unverifiable: 'UNVERIFIABLE',
+  supported: 'The engine checked this claim against the recording and the recording agrees.',
+  contradicted: 'The engine checked this claim against the recording and the recording disagrees.',
+  unverifiable: 'The recording does not hold what is needed to check this claim, so it counts for nothing.',
 };
 
-/** The postmortem under examination: edit the JSON and every claim is re-checked. */
-export function Claims({ text, onText, results, error }: Props) {
+const LABEL: Record<ClaimStatus, string> = {
+  supported: 'Supported',
+  contradicted: 'Contradicted',
+  unverifiable: 'Unverifiable',
+};
+
+/** The postmortem under examination: edit the JSON and every claim is checked again. */
+export function Claims({ text, onText, results, error, available, active, onLoad }: Props) {
   const counts = results ? tally(results) : null;
-  // Stamps land once per distinct set of verdicts; the sweep crosses the list once each
-  // time the claims are checked again (an edit), but not when the list first appears.
-  const stampKey = results ? results.map((r) => r.status).join('|') : '';
-  const [sweeps, setSweeps] = useState(0);
-  const hadResults = useRef(false);
-  useEffect(() => {
-    if (!results) {
-      hadResults.current = false;
-      return;
-    }
-    if (hadResults.current) setSweeps((n) => n + 1);
-    hadResults.current = true;
-  }, [results]);
+  const [editing, setEditing] = useState(false);
   // The results come back in the order of the claims in the text, so the same index finds
   // the structured assertion each sentence is checked by.
   const claims = claimsOf(text);
+  const empty = !results && !error && text.trim() === '';
   return (
-    <section className="card claims">
-      <p className="panel-label">EXHIBIT 04 · CLAIMS</p>
-      <h2>Claims under examination</h2>
-      <p className="tagline">The creature writes. The coroner checks.</p>
-      <p className="muted">
-        An AI wrote this postmortem. Every claim has a sentence and a structured assertion. The Rust
-        engine, running right here in your browser, checks the assertion against the bundle (the
-        verdict) and checks that the sentence says the same thing (the wording).
-      </p>
-
-      {error && <div className="error" role="alert">{error}</div>}
-
+    <section className="panel claims" aria-labelledby="claims-title">
+      <header className="panel-head">
+        <h2 id="claims-title">Postmortem claims</h2>
+        <p className="panel-sub">Each claim checked against the recording. Click one to see how.</p>
+      </header>
+      {available.length > 0 && (
+        <div className="switch" role="group" aria-label="Postmortem to check">
+          {available.map((p) => (
+            <button key={p.file} className={active === p.file ? 'on' : ''} aria-pressed={active === p.file} onClick={() => onLoad(p.file)}>
+              {p.label}
+            </button>
+          ))}
+          <button className={text.trim() === '' ? 'on' : ''} aria-pressed={text.trim() === ''} onClick={() => onLoad(null)}>
+            None
+          </button>
+        </div>
+      )}
+      {error && (
+        <div className="error" role="alert">
+          {error}
+        </div>
+      )}
       {results && counts && (
         <>
-          <div className="tally">
-            <span className="pill ok">{counts.supported} supported</span>
-            <span className="pill bad">{counts.contradicted} contradicted</span>
-            <span className="pill warn">{counts.unverifiable} unverifiable</span>
-            <span className={`pill ${counts.wordingMismatches > 0 ? 'stitch' : 'quiet'}`}>
-              {counts.wordingMismatches} wording mismatch{counts.wordingMismatches === 1 ? '' : 'es'}
-            </span>
+          {/* Only the counts that are not zero; the full tally is in data-tally for tools. */}
+          <div
+            className="tally"
+            aria-label="Verdicts"
+            data-tally={[counts.supported, counts.contradicted, counts.unverifiable, counts.wordingMismatches].join(',')}
+          >
+            <span className="tally-total">{results.length} claims</span>
+            {counts.supported > 0 && <span className="pill ok">{counts.supported} supported</span>}
+            {counts.contradicted > 0 && <span className="pill bad">{counts.contradicted} contradicted</span>}
+            {counts.unverifiable > 0 && <span className="pill warn">{counts.unverifiable} unverifiable</span>}
+            {counts.wordingMismatches > 0 && (
+              <span className="pill warn">
+                {counts.wordingMismatches} wording mismatch{counts.wordingMismatches === 1 ? '' : 'es'}
+              </span>
+            )}
           </div>
-          <div className="claim-wrap">
-          {sweeps > 0 && <span key={sweeps} className="recheck-sweep" aria-hidden="true" />}
-          <ul key={stampKey} className="claim-list stamp-in">
+          <ul className="claim-list">
             {results.map((r, i) => (
-              <li key={i} className={`claim ${r.status}${r.wording.status === 'mismatch' ? ' misworded' : ''}`} style={{ ['--i' as string]: i }}>
-                <span className={`badge ${r.status}`} title={MEANING[r.status]}>
-                  {LABEL[r.status]}
-                </span>
-                <div>
-                  <div className="claim-text">{r.text}</div>
-                  <Assertion claim={claims[i]} />
-                  <div className="claim-detail">{r.detail}</div>
+              <li key={i} className={`claim ${r.status}${r.wording.status === 'mismatch' ? ' misworded' : ''}`}>
+                <div className="badges">
+                  <span className={`badge ${r.status}`} title={MEANING[r.status]}>
+                    {LABEL[r.status]}
+                  </span>
                   {r.wording.status === 'mismatch' && (
-                    <div className="wording-mismatch" role="note">
-                      <span className="badge wording">WORDING MISMATCH</span> {r.wording.detail}
-                    </div>
+                    <span className="badge wording" title="The sentence does not say what its own check says.">
+                      Wording
+                    </span>
                   )}
                 </div>
+                {/* A supported claim shows what it says and what was checked; the engine's
+                    reasoning is one click away. Anything else shows the reasoning at once,
+                    because that is where the problem is. */}
+                {r.status === 'supported' && r.wording.status !== 'mismatch' ? (
+                  <details className="claim-body">
+                    <summary>
+                      <span className="claim-text">{r.text}</span>
+                    </summary>
+                    <Assertion claim={claims[i]} />
+                    <div className="claim-detail">{readable(r.detail)}</div>
+                  </details>
+                ) : (
+                  <div className="claim-body">
+                    <div className="claim-text">{r.text}</div>
+                    <Assertion claim={claims[i]} />
+                    <div className="claim-detail">{readable(r.detail)}</div>
+                    {r.wording.status === 'mismatch' && (
+                      <div className="wording-mismatch" role="note">
+                        {readable(r.wording.detail)}
+                      </div>
+                    )}
+                  </div>
+                )}
               </li>
             ))}
           </ul>
-          </div>
         </>
       )}
-
-      {!results && !error && text.trim() === '' && (
+      {empty && (
         <div className="empty" role="status">
-          <strong>No postmortem is loaded for this case file.</strong> Paste one in the box below, or go back and
-          open one of the postmortems next to this case file (for example the one Kiro wrote through MCP).
+          <p>
+            No postmortem is loaded.{available.length > 0 ? ' Choose one above, or ' : ' '}
+            <button className="text inline" onClick={() => setEditing(true)}>
+              paste your own
+            </button>
+            .
+          </p>
         </div>
       )}
-      <details open={!results}>
-        <summary>Postmortem JSON (edit it: change a number in a sentence and watch the wording flip)</summary>
-        <textarea
-          value={text}
-          onChange={(ev) => onText(ev.target.value)}
-          spellCheck={false}
-          rows={14}
-          aria-label="Postmortem JSON"
-        />
+      <details className="more" open={editing} onToggle={(e) => setEditing((e.currentTarget as HTMLDetailsElement).open)}>
+        <summary>Edit the postmortem JSON</summary>
+        <p className="hint">Change a number in a sentence: the wording check flags it. Change a number in a check: the verdict changes.</p>
+        <textarea value={text} onChange={(ev) => onText(ev.target.value)} spellCheck={false} rows={14} aria-label="Postmortem JSON" />
       </details>
     </section>
   );

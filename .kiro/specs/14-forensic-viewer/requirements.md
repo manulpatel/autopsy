@@ -1,5 +1,7 @@
 # Requirements: 14 — The forensic viewer (themed look, second pass)
 
+> **Superseded on 2026-12-03 by spec 15 (`../15-quiet-viewer/`).** The look described here was built, then replaced: it read as a template and hid the answer. Kept as a record of what was tried.
+
 ## Introduction
 The viewer (`web/`) already works and already has a first themed pass (landing page, legend, verdict symbols, coffin-and-bolt logo, phone layout).
 It reads as a tidy dark developer page. This spec gives it a distinct identity, a

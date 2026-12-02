@@ -1,7 +1,5 @@
 # Autopsy
 
-![Autopsy: an AI wrote your postmortem. Is it true?](docs/media/readme-banner.jpg)
-
 **AI postmortems where every claim is checked against the evidence.**
 A flight recorder for microservice incidents: record an incident into one small
 file, let an AI (Kiro) investigate and write the postmortem, and have a Rust
@@ -11,16 +9,16 @@ engine, running in your browser as WebAssembly, check every claim.
 
 ![The landing page: an AI wrote your postmortem, is it true?](docs/img/landing.png)
 
-![Kiro's draft corrected: every claim supported](docs/img/kiro-corrected.png)
+![A draft written from memory: three claims contradicted by the recording, one unverifiable](docs/img/wrong-claim.png)
 
-Design notes and sources: [`docs/DESIGN.md`](docs/DESIGN.md).
+Design rules: [`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## What works today
 - `.autopsy` bundle: a compact, validated, versioned incident file (about 40 KB for the 8-service sample).
 - **Analysis engine** (Rust, deterministic): finds the service that broke first and ranks the changes that could have caused it, with numbers as proof.
 - **Claim checker**: each claim in an AI postmortem is `supported`, `contradicted` or `unverifiable`, with the real numbers.
 - **Wording check**: a separate field says whether the claim's sentence agrees with its own check (`matches`, `mismatch`, `not_checked`). A claim can be supported and still carry a wording mismatch, for example "errors reached 12%" next to a check of 31%. The verdict never depends on the sentence.
-- **Browser viewer**: the same engine as WebAssembly, no server. Service map, time slider, suspects, evidence, claims.
+- **Browser viewer**: the same engine as WebAssembly, no server. The checked claims first, then suspect changes, a service map with an error-rate chart and time slider, and the numbers for each service.
 - **Several culprits**: the engine reports each service that broke on its own as a *fault site*, with its own suspects, its own steps (lasting jumps or drops in the error rate, each tied to the changes just before it) and, when a change was later undone, revert evidence (did the error rate go back down?).
 - **More claim kinds**: `fault_site`, `site_cause`, `step_rise` and `recovered_after_revert`, checked the same way as the older ones.
 - **Fake-incident generator** with a known cause and decoys, used to test the engine. Scenarios: `single`, `two-sites`, `stepwise`, `shared-change`, `reverted-full`, `reverted-partial`, `complex`.

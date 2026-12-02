@@ -1,20 +1,20 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Claims } from './components/Claims';
 import { Evidence } from './components/Evidence';
-import { HowToRead } from './components/HowToRead';
-import { Landing } from './components/Landing';
 import { ExportMarkdown } from './components/ExportMarkdown';
+import { Landing } from './components/Landing';
 import { ServiceGraph } from './components/ServiceGraph';
 import { Suspects } from './components/Suspects';
 import { Timeline } from './components/Timeline';
 import { analyze, checkClaims, inspect, loadEngine, version } from './engine';
-import { clock } from './graph';
+import { clock, readable } from './graph';
 import { loadTemplate, saveTemplate } from './traceLinks';
 import type { BundleJson, ClaimResult, Report, SampleIndexEntry, SpecimenData } from './types';
 
 const SAMPLES = `${import.meta.env.BASE_URL}samples/`;
-/** The real recording the landing page draws as its specimen. */
+/** The real recording the landing page replays. */
 const SPECIMEN_BUNDLE = 'real-payment-failure.autopsy';
+const SOURCE_URL = 'https://github.com/manulpatel/autopsy';
 
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -25,6 +25,8 @@ export function App() {
   const [engineText, setEngineText] = useState('');
   const [samples, setSamples] = useState<SampleIndexEntry[]>([]);
   const [fileName, setFileName] = useState<string | null>(null);
+  /** The shipped case that is open, if any: its other postmortems are offered when none is loaded. */
+  const [current, setCurrent] = useState<SampleIndexEntry | null>(null);
 
   const [bytes, setBytes] = useState<Uint8Array | null>(null);
   const [bundle, setBundle] = useState<BundleJson | null>(null);
@@ -34,6 +36,12 @@ export function App() {
   const [index, setIndex] = useState(0);
 
   const [pmText, setPmText] = useState('');
+  /** The shipped postmortem file now in the box. Cleared when the text is edited by hand. */
+  const [activePm, setActivePm] = useState<string | null>(null);
+  const editPm = (text: string) => {
+    setPmText(text);
+    setActivePm(null);
+  };
   const [traceTemplate, setTraceTemplate] = useState(loadTemplate);
   const changeTraceTemplate = (template: string) => {
     setTraceTemplate(template);
@@ -59,8 +67,8 @@ export function App() {
       .catch(() => setSamples([]));
   }, []);
 
-  // The landing page's specimen: the real recording, read and analysed by the engine. A
-  // failure only hides the drawing; the hero copy and buttons do not depend on it.
+  // The landing page's replay: the real recording, read and analysed by the engine. A
+  // failure only hides the drawing; the copy and buttons do not depend on it.
   useEffect(() => {
     if (!engineReady) return;
     let live = true;
@@ -98,6 +106,7 @@ export function App() {
       const first = r.incident_onset ?? b.window.start;
       setIndex(Math.max(0, Math.round((first - b.window.start) / 10) + 3));
       setSelected(r.root_candidates[0] ?? r.services[0]?.service ?? null);
+      window.scrollTo(0, 0);
     } catch (e) {
       setBundle(null);
       setReport(null);
@@ -115,7 +124,7 @@ export function App() {
     }
   }, [engineReady, bytes, bundle, excluded]);
 
-  // Any change to the bundle, the exclusions or the postmortem re-checks every claim.
+  // Any change to the bundle, the exclusions or the postmortem checks every claim again.
   useEffect(() => {
     if (!engineReady || !bytes || !bundle) return;
     if (pmText.trim() === '') {
@@ -136,50 +145,74 @@ export function App() {
     for (const file of Array.from(files)) {
       if (file.name.endsWith('.autopsy')) {
         setFileName(file.name);
+        setCurrent(null);
         setPmText('');
+        setActivePm(null);
         setBytes(new Uint8Array(await file.arrayBuffer()));
       } else if (file.name.endsWith('.json')) {
         setPmText(await file.text());
+        setActivePm(null);
       } else {
         setError(`${file.name}: expected a .autopsy bundle or a postmortem .json file.`);
       }
     }
   }, []);
 
+  const loadPostmortem = async (file: string | null) => {
+    if (file === null) {
+      setPmText('');
+      setActivePm(null);
+      return;
+    }
+    const pm = await fetch(`${SAMPLES}${file}`);
+    setPmText(pm.ok ? await pm.text() : '');
+    setActivePm(pm.ok ? file : null);
+  };
+
   const loadSample = async (entry: SampleIndexEntry, postmortem?: string) => {
     try {
       const res = await fetch(`${SAMPLES}${entry.bundle}`);
       if (!res.ok) throw new Error(`could not load ${entry.bundle}`);
       setFileName(entry.bundle);
+      setCurrent(entry);
       setBytes(new Uint8Array(await res.arrayBuffer()));
-      if (postmortem) {
-        const pm = await fetch(`${SAMPLES}${postmortem}`);
-        setPmText(pm.ok ? await pm.text() : '');
-      } else {
-        setPmText('');
-      }
+      await loadPostmortem(postmortem ?? null);
     } catch (e) {
       setError(message(e));
     }
+  };
+
+  const close = () => {
+    setBytes(null);
+    setBundle(null);
+    setReport(null);
+    setResults(null);
+    setPmText('');
+    setActivePm(null);
+    setCurrent(null);
   };
 
   const toggleExcluded = (change: string) =>
     setExcluded((cur) => (cur.includes(change) ? cur.filter((c) => c !== change) : [...cur, change]));
 
   const bucket = bundle ? bundle.window.start + index * 10 : 0;
-  const headline = useMemo(() => {
+  /** The engine's answer as a title and one line under it. */
+  const headline = useMemo((): { title: string; cause: string | null } | null => {
     if (!report) return null;
     const top = report.ranking[0];
-    if (!report.incident_onset) return 'No incident detected in this bundle.';
+    if (!report.incident_onset) return { title: 'No incident detected in this recording.', cause: null };
     if (report.sites.length >= 2) {
       const names = report.sites.map((x) => x.service).join(' and ');
-      return `${report.sites.length} services broke on their own: ${names}. Each has its own suspects below.`;
+      return { title: `${report.sites.length} services broke on their own: ${names}`, cause: 'Each has its own suspects.' };
     }
-    if (!top) {
-      return `${report.root_candidates.join(', ')} broke at ${clock(report.incident_onset)} UTC. No change qualifies as the cause.`;
-    }
-    return `${top.service} broke at ${clock(report.incident_onset)} UTC. Most likely cause: ${top.change} (${top.description}).`;
+    const who = top?.service ?? report.root_candidates.join(', ');
+    return {
+      title: `${who} broke at ${clock(report.incident_onset)} UTC`,
+      cause: top ? `Most likely cause: ${top.change}, ${readable(top.description)}` : 'No change qualifies as the cause.',
+    };
   }, [report]);
+
+  const open = bundle && report;
 
   return (
     <div
@@ -196,111 +229,133 @@ export function App() {
       }}
     >
       <a className="skip" href="#main">
-        Skip to the case file
+        Skip to content
       </a>
-      <header className="masthead">
-        <h1>
-          <Logo /> AUTOPSY<span className="full-stop" aria-hidden="true" />
+      <header className="topbar">
+        <h1 className="brand">
+          {open ? (
+            <button className="brand-button" onClick={close} aria-label="Autopsy: back to all cases">
+              <Logo /> Autopsy
+            </button>
+          ) : (
+            <>
+              <Logo /> Autopsy
+            </>
+          )}
         </h1>
-        <div className="case-label">CASE FILE // {bundle && fileName ? fileName : 'no case open'}</div>
-        <div className="engine" role="status">
-          <span className={`status-dot${engineReady ? ' ready' : ''}`} aria-hidden="true" />
-          {engineReady ? `engine ready · ${engineText}` : 'starting engine… (reanimating WebAssembly)'}
-          {!engineReady && <span className="scanbar" aria-hidden="true" />}
+        {open && fileName && <span className="file-name mono">{fileName}</span>}
+        <div className="topbar-right">
+          {/* Shown while the engine starts; once ready it stays for tools and screen readers only. */}
+          <span className={`engine${engineReady ? ' ready' : ''}`} role="status" title={engineText}>
+            {engineReady ? 'engine ready' : 'Starting the engine…'}
+          </span>
+          <a href={SOURCE_URL} target="_blank" rel="noopener noreferrer">
+            Source
+          </a>
         </div>
       </header>
+
       <main id="main">
-
-      {error && (
-        <div className="error" role="alert">
-          {error}
-        </div>
-      )}
-
-      {!bundle && (
-        <Landing samples={samples} specimen={specimen} onOpen={(e, pm) => void loadSample(e, pm)} onFiles={(f) => void loadFiles(f)} />
-      )}
-
-      {bundle && report && (
-        <>
-          <section className="verdict card">
-            <div className="verdict-label">CAUSE OF FAILURE</div>
-            <div className="verdict-text">{headline}</div>
-            {report.judgement && (
-              <div className="verdict-sub" data-testid="trust">
-                <span className={`pill ${report.judgement.confidence === 'high' ? 'ok' : report.judgement.confidence === 'none' ? 'bad' : 'warn'}`}>
-                  {report.judgement.confidence} confidence
-                </span>{' '}
-                normal = {report.judgement.baseline_buckets * 10} s measured
-                {report.judgement.warmup_skipped > 0 && `, after skipping ${report.judgement.warmup_skipped * 10} s of sparse start`}
-              </div>
-            )}
-            {report.incident_onset !== null && (
-              <div className="onset-row">ONSET (TIME OF DEATH) {clock(report.incident_onset)} UTC</div>
-            )}
-            <div className="verdict-sub">
-              <span className="toe-tag">{fileName}</span> ·{' '}
-              <button className="link" onClick={() => { setBytes(null); setBundle(null); setReport(null); setResults(null); setPmText(''); }}>
-                open another
-              </button>
-            </div>
-            {bytes && <ExportMarkdown bytes={bytes} postmortemText={pmText} excluded={excluded} fileName={fileName} />}
-          </section>
-
-          <HowToRead />
-
-          <div className="grid">
-            <section className="card wide">
-              <p className="panel-label">EXHIBIT 01 · SERVICE MAP</p>
-              <h2>Service map</h2>
-              <p className="muted">Arrows point from caller to callee. Color shows each service's error rate at the time you pick below.</p>
-              <div className="scroll-x">
-                <ServiceGraph bundle={bundle} report={report} bucket={bucket} selected={selected} onSelect={setSelected} />
-              </div>
-              <Timeline bundle={bundle} report={report} service={selected} index={index} onIndex={setIndex} />
-            </section>
-            <Suspects report={report} excluded={excluded} onToggle={toggleExcluded} />
-            <Evidence report={report} service={selected} traceTemplate={traceTemplate} onTraceTemplate={changeTraceTemplate} />
+        {error && (
+          <div className="error" role="alert">
+            {error}
           </div>
+        )}
 
-          <Claims text={pmText} onText={setPmText} results={results} error={pmError} />
+        {!open && (
+          <Landing samples={samples} specimen={specimen} onOpen={(e, pm) => void loadSample(e, pm)} onFiles={(f) => void loadFiles(f)} />
+        )}
 
-          {report.notes.length > 0 && (
-            <section className="card">
-              <p className="panel-label">CORONER'S NOTES</p>
-              <h2>Notes on this analysis</h2>
-              <ul>
-                {report.notes.map((n) => (
-                  <li key={n}>{n}</li>
-                ))}
-              </ul>
+        {open && (
+          <>
+            <section className="case-head verdict">
+              <div className="case-head-main">
+                <button className="text back" onClick={close}>
+                  ← All cases
+                </button>
+                <h2 className="verdict-text">{headline?.title}</h2>
+                {headline?.cause && <p className="verdict-cause">{headline.cause}</p>}
+                <p className="verdict-meta" data-testid="trust">
+                  {report.judgement && (
+                    <span className={`pill ${report.judgement.confidence === 'high' ? 'ok' : report.judgement.confidence === 'none' ? 'bad' : 'warn'}`}>
+                      {report.judgement.confidence} confidence
+                    </span>
+                  )}
+                  {report.incident_onset !== null && (
+                    <span className="onset-row">
+                      Onset <span className="mono">{clock(report.incident_onset)} UTC</span>
+                    </span>
+                  )}
+                  {report.judgement && (
+                    <span>
+                      Normal period: first {report.judgement.baseline_buckets * 10} s
+                      {report.judgement.warmup_skipped > 0 && ` (after ${report.judgement.warmup_skipped * 10} s of sparse start)`}
+                    </span>
+                  )}
+                </p>
+              </div>
+              {bytes && <ExportMarkdown bytes={bytes} postmortemText={pmText} excluded={excluded} fileName={fileName} />}
             </section>
-          )}
-        </>
-      )}
 
+            <div className="case-row">
+              <Claims
+                text={pmText}
+                onText={editPm}
+                results={results}
+                error={pmError}
+                available={current?.postmortems ?? []}
+                active={activePm}
+                onLoad={(f) => void loadPostmortem(f)}
+              />
+              <div className="side">
+                <Suspects report={report} excluded={excluded} onToggle={toggleExcluded} />
+                {report.notes.length > 0 && (
+                  <section className="panel" aria-labelledby="notes-title">
+                    <header className="panel-head">
+                      <h2 id="notes-title">Notes</h2>
+                      <p className="panel-sub">What the engine could not judge.</p>
+                    </header>
+                    <ul className="notes">
+                      {report.notes.map((n) => (
+                        <li key={n}>{readable(n)}</li>
+                      ))}
+                    </ul>
+                  </section>
+                )}
+              </div>
+            </div>
+
+            <div className="case-row">
+              <section className="panel" aria-labelledby="map-title">
+                <header className="panel-head">
+                  <h2 id="map-title">Service map</h2>
+                  <p className="panel-sub">Red: failing at the selected time. ROOT: broke first. Click a service; drag the slider to replay.</p>
+                </header>
+                <div className="scroll-x">
+                  <ServiceGraph bundle={bundle} report={report} bucket={bucket} selected={selected} onSelect={setSelected} />
+                </div>
+                <Timeline bundle={bundle} report={report} service={selected} index={index} onIndex={setIndex} />
+              </section>
+              <div className="side">
+                <Evidence report={report} service={selected} traceTemplate={traceTemplate} onTraceTemplate={changeTraceTemplate} />
+              </div>
+            </div>
+          </>
+        )}
       </main>
 
       <footer>
-        <p>
-          Autopsy · Kiroween 2026 · Frankenstein · the analysis engine is Rust compiled to WebAssembly · the
-          ranking is deterministic, AI text is never trusted without a check.
-        </p>
-        <p>
-          Built with Kiro: 14 specs, steering rules, hooks, a custom reviewer agent, an MCP server and property
-          tests. See the <code>.kiro</code> folder in the repository.
-        </p>
-        <p className="footer-mono">Examined in your browser. Nothing leaves this page.</p>
+        Runs in your browser. Nothing is uploaded. MIT licensed.
       </footer>
     </div>
   );
 }
 
-/** A coffin with a lightning bolt: the autopsy table and the monster's spark. Decorative. */
+/** The logo: a coffin outline with a spark. Decorative. */
 function Logo() {
   return (
-    <svg className="logo-mark" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true" focusable="false">
-      <path d="M11 3h10l5 8-4 18H10L6 11z" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+    <svg className="logo-mark" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true" focusable="false">
+      <path d="M11 3h10l5 8-4 18H10L6 11z" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
       <path d="M17.5 8l-5 8h4l-2 8 6-9h-4z" fill="currentColor" />
     </svg>
   );

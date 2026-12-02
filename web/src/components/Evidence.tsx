@@ -15,10 +15,11 @@ export function Evidence({ report, service, traceTemplate, onTraceTemplate }: Pr
   const info = report.services.find((s) => s.service === service);
   if (!info) {
     return (
-      <section className="card">
-        <p className="panel-label">EXHIBIT 03 · EVIDENCE</p>
-        <h2>Evidence</h2>
-        <p className="muted">Click a service in the graph to see its numbers.</p>
+      <section className="panel" aria-labelledby="evidence-title">
+        <header className="panel-head">
+          <h2 id="evidence-title">Evidence</h2>
+          <p className="panel-sub">Click a service on the map to see its numbers.</p>
+        </header>
       </section>
     );
   }
@@ -26,46 +27,46 @@ export function Evidence({ report, service, traceTemplate, onTraceTemplate }: Pr
   const verdict =
     info.status === 'anomalous'
       ? info.is_root_candidate
-        ? 'Broke first: none of the services it calls are broken.'
+        ? 'Broke first: none of the services it calls broke.'
         : 'Broke too, but a service it calls broke as well. Likely a victim.'
       : info.status === 'healthy'
         ? 'Stayed within its normal range.'
-        : 'Not enough normal traffic to judge.';
-
+        : 'Too little normal traffic to judge.';
   return (
-    <section className="card">
-      <p className="panel-label">EXHIBIT 03 · EVIDENCE</p>
-      <h2>
-        Evidence: {info.service}
-        {info.is_root_candidate && <span className="pill bad">ROOT</span>}
-      </h2>
-      <p>{verdict}</p>
+    <section className="panel" aria-labelledby="evidence-title">
+      <header className="panel-head">
+        <h2 id="evidence-title">
+          Evidence: {info.service}
+          {info.is_root_candidate && <span className="tag bad">ROOT</span>}
+        </h2>
+        <p className="panel-sub">{verdict}</p>
+      </header>
       <table className="numbers">
         <thead>
           <tr>
-            <th />
-            <th>Before</th>
-            <th>After</th>
+            <th scope="col" />
+            <th scope="col">Before</th>
+            <th scope="col">After</th>
           </tr>
         </thead>
         <tbody>
           <tr>
-            <td>Requests</td>
+            <th scope="row">Requests</th>
             <td>{info.before.requests}</td>
             <td>{info.after.requests}</td>
           </tr>
           <tr>
-            <td>Error rate</td>
+            <th scope="row">Error rate</th>
             <td>{percent(info.before.error_per_mille)}</td>
             <td>{percent(info.after.error_per_mille)}</td>
           </tr>
           <tr>
-            <td>Median latency</td>
+            <th scope="row">Median latency</th>
             <td>{micros(info.before.p50_us)}</td>
             <td>{micros(info.after.p50_us)}</td>
           </tr>
           <tr>
-            <td>Slow (p95) latency</td>
+            <th scope="row">p95 latency</th>
             <td>{micros(info.before.p95_us)}</td>
             <td>{micros(info.after.p95_us)}</td>
           </tr>
@@ -77,20 +78,16 @@ export function Evidence({ report, service, traceTemplate, onTraceTemplate }: Pr
           <ul className="steps">
             {site.steps.map((st) => (
               <li key={st.at}>
-                {clock(st.at)} UTC: {percent(st.from_per_mille)} → {percent(st.to_per_mille)} (
-                {st.rise_per_mille >= 0 ? '+' : '-'}
-                {percent(Math.abs(st.rise_per_mille))})
-                {st.explained_by.length > 0 && (
-                  <span className="muted"> · after {st.explained_by.join(', ')}</span>
-                )}
+                <span className="mono">{clock(st.at)}</span> {percent(st.from_per_mille)} → {percent(st.to_per_mille)}
+                {st.explained_by.length > 0 && <span className="muted"> after {st.explained_by.join(', ')}</span>}
               </li>
             ))}
           </ul>
         </>
       )}
       {info.example_traces.length > 0 && (
-        <>
-          <h3>Example failed traces</h3>
+        <details className="more">
+          <summary>Example failed traces ({info.example_traces.length})</summary>
           <ul className="traces">
             {info.example_traces.map((t) => {
               const href = traceUrl(traceTemplate, t);
@@ -98,17 +95,16 @@ export function Evidence({ report, service, traceTemplate, onTraceTemplate }: Pr
                 <li key={t}>
                   <code>{t}</code>
                   {href && (
-                    <>
-                      {' '}
-                      <a href={href} target="_blank" rel="noopener noreferrer">open trace</a>
-                    </>
+                    <a href={href} target="_blank" rel="noopener noreferrer">
+                      open
+                    </a>
                   )}
                 </li>
               );
             })}
           </ul>
           <label className="trace-template">
-            <span className="muted">Trace link template (needs access to your tracing UI; stays in this browser):</span>
+            <span className="muted small-text">Link template for your tracing UI (kept in this browser)</span>
             <input
               type="text"
               value={traceTemplate}
@@ -117,7 +113,7 @@ export function Evidence({ report, service, traceTemplate, onTraceTemplate }: Pr
               aria-label="Trace link template"
             />
           </label>
-        </>
+        </details>
       )}
     </section>
   );

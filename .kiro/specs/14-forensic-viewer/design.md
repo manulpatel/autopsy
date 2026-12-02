@@ -1,5 +1,7 @@
 # Design: 14 — The forensic viewer
 
+> **Superseded on 2026-12-03 by spec 15 (`../15-quiet-viewer/`).** The look described here was built, then replaced: it read as a template and hid the answer. Kept as a record of what was tried.
+
 This file is written so that any coding agent (or person) can pick it up cold and build
 it. Read §0 and §1 first, then §10 (what must not break), then work through
 `tasks.md`. Every number here was measured on 2026-12-02 unless marked "to verify".

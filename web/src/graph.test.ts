@@ -8,6 +8,7 @@ import {
   micros,
   revertText,
   percent,
+  readable,
   seriesOf,
   uniqueEdges,
 } from './graph';
@@ -129,5 +130,17 @@ describe('revertText', () => {
   });
   it('admits when there is too little data', () => {
     expect(revertText({ status: 'no_data', ...base })).toContain('too little data');
+  });
+});
+
+describe('readable', () => {
+  it('adds the clock time to a unix timestamp and keeps the number', () => {
+    expect(readable('started failing in the bucket beginning at unix 1796231430; claimed 1796231430')).toBe(
+      'started failing in the bucket beginning at 17:10:30 UTC (unix 1796231430); claimed 1796231430',
+    );
+  });
+  it('turns ASCII arrows into real ones and leaves other text alone', () => {
+    expect(readable('paymentFailure: off -> 50%')).toBe('paymentFailure: off → 50%');
+    expect(readable('a->b, 42 ms')).toBe('a->b, 42 ms');
   });
 });

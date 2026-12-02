@@ -14,9 +14,9 @@ interface Props {
 }
 
 /** Room above the top row for change markers. */
-const SUTURE_TOP = 24;
+const MARK_TOP = 22;
 /** Horizontal distance between two markers on the same service. */
-const SUTURE_GAP = 48;
+const MARK_GAP = 48;
 
 /** The service call graph, colored by each service's health in one bucket. */
 export function ServiceGraph({ bundle, report, bucket, selected, onSelect, variant = 'case' }: Props) {
@@ -37,7 +37,7 @@ export function ServiceGraph({ bundle, report, bucket, selected, onSelect, varia
   // Changes that touch a drawn service. The room for them is reserved whether or not they
   // have happened yet at this bucket, so the map does not jump while the replay runs.
   const touching = bundle.changes.filter((c) => c.services.some((s) => pos.has(s)));
-  const top = touching.length > 0 ? SUTURE_TOP : 0;
+  const top = touching.length > 0 ? MARK_TOP : 0;
   const shown = touching.filter((c) => c.at_unix_secs <= bucket + 10);
   const slot = new Map<string, number>();
 
@@ -57,9 +57,6 @@ export function ServiceGraph({ bundle, report, bucket, selected, onSelect, varia
         <marker id={`arrow-bad-${uid}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
           <path d="M0,0 L10,5 L0,10 z" className="arrow-head bad" />
         </marker>
-        <filter id={`glow-${uid}`} x="-50%" y="-50%" width="200%" height="200%">
-          <feGaussianBlur stdDeviation="8" />
-        </filter>
       </defs>
       {edges.map((e) => {
         const a = pos.get(e.from);
@@ -103,20 +100,17 @@ export function ServiceGraph({ bundle, report, bucket, selected, onSelect, varia
                 }
               : {})}
           >
-            {isRoot && h === 'bad' && (
-              <rect x={-6} y={-6} width={NODE_W + 12} height={NODE_H + 12} rx={4} className="root-glow" filter={`url(#glow-${uid})`} />
-            )}
-            <rect width={NODE_W} height={NODE_H} rx={2} />
-            <text x={10} y={19} className="node-name">
+            <rect width={NODE_W} height={NODE_H} rx={4} />
+            <text x={10} y={17} className="node-name">
               {n.name}
             </text>
-            <text x={10} y={36} className="node-rate">
+            <text x={10} y={32} className="node-rate">
               {percent(r)} errors
             </text>
             {isRoot && (
-              <g transform={`translate(${NODE_W - 44},-9)`}>
-                <rect width={44} height={16} rx={2} className="root-tag" />
-                <text x={22} y={12} textAnchor="middle" className="root-tag-text">
+              <g transform={`translate(${NODE_W - 42},-8)`}>
+                <rect width={40} height={15} rx={3} className="root-tag" />
+                <text x={20} y={11} textAnchor="middle" className="root-tag-text">
                   ROOT
                 </text>
               </g>
@@ -124,8 +118,8 @@ export function ServiceGraph({ bundle, report, bucket, selected, onSelect, varia
           </g>
         );
       })}
-      {/* Change markers: a diamond stitched to each service the change touched, from the
-          change's own bucket onward. A change that undid another is drawn grey. */}
+      {/* Change markers: a diamond above each service the change touched, from the change's
+          own bucket onward. A change that undid another is drawn grey. */}
       {shown.flatMap((c) =>
         c.services.flatMap((s) => {
           const n = pos.get(s);
@@ -133,14 +127,14 @@ export function ServiceGraph({ bundle, report, bucket, selected, onSelect, varia
           const k = slot.get(s) ?? 0;
           slot.set(s, k + 1);
           // Top-left of the node, so a marker never covers the ROOT tag on the right.
-          const dx = n.x + 10 + k * SUTURE_GAP;
-          const dy = n.y - 14;
+          const dx = n.x + 10 + k * MARK_GAP;
+          const dy = n.y - 13;
           return [
-            <g key={`${c.id}>${s}`} className={`suture${c.reverts ? ' undo' : ''}`}>
+            <g key={`${c.id}>${s}`} className={`change-mark${c.reverts ? ' undo' : ''}`}>
               <title>{`${c.id} · ${clock(c.at_unix_secs)} · ${c.description}`}</title>
-              <line x1={dx} x2={dx} y1={dy + 5} y2={n.y} className="suture-line" />
-              <rect x={dx - 4} y={dy - 4} width={8} height={8} transform={`rotate(45 ${dx} ${dy})`} className="suture-mark" />
-              <text x={dx + 9} y={dy + 4} className="suture-text">
+              <line x1={dx} x2={dx} y1={dy + 5} y2={n.y} className="mark-line" />
+              <rect x={dx - 4} y={dy - 4} width={8} height={8} transform={`rotate(45 ${dx} ${dy})`} className="mark-dot" />
+              <text x={dx + 9} y={dy + 4} className="mark-text">
                 {c.id}
               </text>
             </g>,
