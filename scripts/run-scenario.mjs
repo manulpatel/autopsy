@@ -271,7 +271,8 @@ async function ensureLoad() {
   if (!want) return;
   for (let attempt = 0; attempt < 6; attempt++) {
     const stats = await getJson('http://localhost:8080/loadgen/stats/requests').catch(() => null);
-    if (stats && stats.user_count === want) return;
+    // The generator spawns in steps, so it can report one or two users over the target.
+    if (stats && Math.abs(stats.user_count - want) <= Math.max(2, want * 0.02)) return;
     log(`WARNING load generator has ${stats?.user_count ?? '?'} users, wanted ${want}: asking again`);
     await fetch('http://localhost:8080/loadgen/swarm', {
       method: 'POST',
