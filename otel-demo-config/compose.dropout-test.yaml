@@ -1,6 +1,9 @@
-# Telemetry dropout test (spec 13): quote keeps serving, but its spans go to an address
-# nobody listens on. Autopsy should say "telemetry dropout", not "quote is down".
+# Telemetry dropout test (spec 13): product-catalog keeps serving, but its spans go to an
+# address nobody listens on. Autopsy should say "telemetry dropout", not "it is down".
+# product-catalog is used (not quote) because its callers' client spans name it
+# (server.address=product-catalog) and it is busy; quote's only caller, shipping, called
+# it in bursts with gaps of minutes (measured 2026-12-02), too thin to judge either way.
 services:
-  quote:
+  product-catalog:
     environment:
       - OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:9

@@ -83,7 +83,11 @@ by the runner in each batch's `summary.md`.
   fault: its spans stopped reaching the recorder (126 requests before, 1 after), while
   its own log shows it kept answering every request. From traces alone, "the service went
   quiet" and "its telemetry went quiet" look the same. Telling them apart needs the
-  caller's view (client spans or metrics), which Autopsy does not keep yet.
+  caller's view. Spec 13 now records it: the callers' own client spans, counted per
+  caller and callee. Live test (2026-12-02): `product-catalog`'s telemetry was pointed at
+  a dead address while it kept serving. Its own spans went to zero; its callers still
+  saw 784 calls per 10 s (772 before), 0.8% failing. The engine reported "telemetry
+  dropout" and no incident.
 
 ## Load and capacity
 On one laptop (Docker VM with 12 GB and 10 CPUs):
