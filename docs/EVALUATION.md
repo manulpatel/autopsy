@@ -35,6 +35,11 @@ broke). Counts are over the valid recordings: 26 at 100 users, 26 at 400 users.
 | 100 users | after spec 10 | 17 of 29 | 24 |
 | 400 users (not used for tuning) | before spec 10 | 14 of 31 | 54 |
 | 400 users (not used for tuning) | after spec 10 | 21 of 31 | 53 |
+| 100 users | after spec 12 | 17 of 29 | 16 |
+| 400 users (not used for tuning) | after spec 12 | 21 of 31 | 38 |
+
+Spec 10 finds partial faults (5 points over 90 s instead of 15 points). Spec 12 stops
+blaming services that went quiet only because the work upstream of them stopped.
 
 Per scenario, with the engine that recorded them (before spec 10), all checks
 (incident, sites, top change, revert evidence, flag watcher):
@@ -52,17 +57,23 @@ by the runner in each batch's `summary.md`.
 - **No false incident** on the healthy control recording.
 
 ### What does not work (yet)
-- **Precision.** The engine reports too many fault sites. Most false ones are
-  consequences reported as causes: the Kafka consumers `accounting` and
-  `fraud-detection` go quiet when checkout stops sending orders, and `email` and
-  `quote` follow checkout. The engine treats "went quiet" as a fault of its own.
+- **Precision.** Still 38 false fault sites at 400 users. After spec 12 most are
+  latency: services whose timings shift a little across the whole system (email,
+  checkout, product-catalog), and `ad` slowing down after the "harmless" decoy flag
+  `adManualGc`, which forces garbage collection and so is probably a real, small effect
+  that the answer key did not expect (to verify).
+- **Kafka edges.** The recorder reads span links, but on the demo no edge from the
+  producer to its consumers was recorded. Spec 12 works around it in the engine; the
+  cause is still to find.
 - **Partial faults under 5 points.** The demo's `cartFailure` at 10% fails about 2 to
   6% of cart's requests; still missed. Spec 10 brought the bar from 15 points to 5.
 - **Slow tails.** Shipping answering some requests 5 s late (its 95th percentile went
   from 1.3 ms to 4.7 s) is not found: the tail rule needs about 3 minutes of evidence
   and is deliberately the slowest to react.
-- **Blind spots of traces:** the image provider emits no spans, so a slow image is
-  invisible; a memory leak in `email` and CPU burn in `ad` barely change span timings.
+- **Blind spots of traces:** the image provider emits no spans and no recorded call
+  reaches it, and with browser users switched off no span waits for an image: during
+  the slow-image fault the proxy's 95th percentile even fell (13.3 ms to 11.3 ms). A
+  slow image is invisible to server-side traces; a memory leak in `email` and CPU burn in `ad` barely change span timings.
   These need metrics, which Autopsy does not ingest.
 
 ## Load and capacity
