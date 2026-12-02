@@ -1,4 +1,4 @@
-# Requirements: 09 — Detection on real traffic 
+# Requirements: 09 — Detection on real traffic
 ## Introduction
 The first recording of a healthy demo, with no fault switched on, was reported
 as an incident. Three causes are in `analyze()`, one is in how the demo is run:

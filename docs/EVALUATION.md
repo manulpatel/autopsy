@@ -16,7 +16,7 @@ feature flags. This page reports what it got right and what it got wrong, misses
   faults, a silent Kafka consumer, a privacy check, and two known blind spots.
 - **Answers written first:** each scenario's expected answer (incident or not, which
   services broke on their own, which change is the top suspect, whether the undo
-  worked) was committed before any run, and not edited afterwards.
+  worked) was written before any run and not edited afterwards.
 - **Runner:** `scripts/run-scenario.mjs` resets the flags, starts a fresh recorder, waits
   for live traffic, flips flags at fixed seconds, stops the recorder, analyses the file
   and compares with the answer. A recording with a gap in traffic or a flag flipped
@@ -98,7 +98,7 @@ by the runner in each batch's `summary.md`.
 
 ## Final batch (all fixes), and what went wrong with it
 The 28 scenarios were run once more at 400 users with the current recorder and engine
-(`full-7`, 14:30 to 19:57). 22 recordings were valid. The same 22 recordings, scored
+(`full-7`). 22 recordings were valid. The same 22 recordings, scored
 with each version of the engine, against the answers written before the first run:
 
 | Engine | Real fault sites found | False fault sites |
@@ -117,8 +117,8 @@ Six recordings are INVALID and not scored: no-fault, slow-shipping, flapping,
 kafka-dead, catalog-cascade, kafka-throttle. Causes: a gap in traffic (3), a flag
 change that ran minutes late (2: 379 s and 364 s), and 20 s without traffic once. The
 first scenario of every batch so far (no-fault) had a 60 to 90 s gap at its start; the
-cause is not found. Most of the others coincide with my own builds, browser checks and
-model sessions on the same laptop while the batch ran, and with one shop outage
+cause is not found. Most of the others coincide with builds and browser checks
+on the same laptop while the batch ran, and with one shop outage
 (17:27, recovered by the runner's wait). That is a likely cause, not a proven one. The
 runner did its job: it refused to score them.
 
@@ -171,7 +171,7 @@ check that accepted a stopped shop. In the demo setup: a collector whose memory 
 stalled all data for 80 s, and services starved of memory before any fault. In
 Autopsy: the partial-fault rule (spec 10), Kafka consumers with no call edge (they are
 linked, not parented, to their producer), and a recording that was lost on SIGTERM.
-Each is fixed, and each fix is described in the commit that made it.
+Each is fixed.
 
 ## Honest limits of this evaluation
 - One machine, one demo, 28 scenarios. The numbers show behaviour, not a general
@@ -179,6 +179,6 @@ Each is fixed, and each fix is described in the commit that made it.
 - The expected answers for some scenarios were predictions about the demo's behaviour
   that could not be checked beforehand; they are marked as predictions in
   `scripts/scenarios.json`.
-- Four recordings were INVALID (gaps in traffic) and are not scored.
+- Invalid recordings (gaps in traffic, late flag changes) are not scored: 2 of 28 in the first batches, 6 of 28 in the final batch (all valid after the rerun).
 - The 400-user recordings were looked at in summary (pass counts) before spec 10 was
   frozen, though never used to tune it.

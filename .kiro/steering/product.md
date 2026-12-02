@@ -23,7 +23,7 @@ evidence usually means giving someone access to production.
 4. **Replays** the bundle on a static website. The same Rust engine runs in the
    browser as WebAssembly. No server, no production access.
 
-## The AI layer : checked claims
+## The AI layer: checked claims
 Pitch: **AI incident postmortems where every claim is checked against the evidence.**
 1. The Rust engine finds the evidence deterministically (ranking, numbers).
 2. An AI agent (Kiro, via the Autopsy MCP server) investigates and writes the

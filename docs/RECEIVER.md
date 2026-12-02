@@ -374,7 +374,7 @@ cargo run -p autopsy-recorder -- analyze incident.autopsy
 
 Options: `--listen ADDR` (default `127.0.0.1:4318`), `--out FILE`, `--queue N`
 (default 32), `--retain-buckets N` (default 360). Binding to a non-loopback
-address prints a warning: there is no authentication.
+address prints a warning: there is no authentication. On a loopback address the recorder also answers 403 to any request whose `Host` header is not `localhost`, `127.0.0.1`, `[::1]` or `host.docker.internal` (DNS rebinding; see `SECURITY.md`).
 
 Quality gates (all green when this page was written): `cargo fmt --check`,
 `cargo clippy --workspace --all-targets --all-features -- -D warnings`,

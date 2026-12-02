@@ -31,15 +31,14 @@ Design notes and sources: [`docs/DESIGN.md`](docs/DESIGN.md).
 - **Flag watcher** (`record --flags FILE`): reads a flagd-format flag file every second and records each flip as a change, with the services it affects and a link to the change it undoes.
 - **Snapshots** (`POST /snapshot`): writes a bundle without stopping the recorder, so an alert webhook can cut the evidence at the moment it fires.
 - **MCP server** (`autopsy-recorder mcp --bundle FILE`): read-only tools and a `write_postmortem` prompt, so an AI agent investigates through the engine. Tested over a real stdio pipe.
-- **Kiro writes and corrects postmortems through MCP**: `.kiro/settings/mcp.json` connects Kiro to the server; the postmortems it wrote are samples in the viewer.
+- **Kiro writes and corrects postmortems through MCP**: `.kiro/settings/mcp.json` connects Kiro to the server; the postmortems it wrote are samples in the viewer (`real-payment-failure.kiro.json`, and the corrected draft).
 - **Postmortem inside the bundle** (`autopsy-recorder attach`): one file carries the evidence and the checked AI claims.
 - **Tested on a real system**: the OpenTelemetry Demo (about 20 services), recorded through one extra Collector exporter (`otel-demo-config/`), with 28 failure scenarios whose expected answers were written before any run (`scripts/scenarios.json`, runner `scripts/run-scenario.mjs`).
 
 **How often it is right on a real system, misses included:** [`docs/EVALUATION.md`](docs/EVALUATION.md). **How it is built and where it breaks:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
-## Not built yet
+## Not built
 - Rollback detection from versions (a version going back to an earlier one).
-- Deploy to GitHub Pages has not been run yet.
 
 ## Try it
 ```bash
@@ -83,6 +82,7 @@ cd web && npm install && npm start
 | `web/` | Vite + React + TypeScript static viewer |
 | `scripts/build-wasm.sh` | Rust -> `.wasm` -> JavaScript glue |
 | `scripts/browser-check.mjs` | Drives headless Chrome against the built site and asserts what the page shows |
+| `SECURITY.md` | What listens where, and what the viewer can and cannot do |
 | `.kiro/` | Specs, steering, hooks, custom agent (kept in the repo on purpose) |
 | `docs/RECEIVER.md` | The recorder explained: fundamentals, flowcharts, file map, decisions |
 
@@ -112,10 +112,13 @@ Limits of the recorder:
 - OTLP over HTTP with protobuf only (JSON senders get 415). Traces only; metrics and logs are not ingested.
 - Only SERVER and CONSUMER spans count. A service that emits only INTERNAL or CLIENT spans is invisible.
 - `200` means queued, not counted. A crash loses what is in the queue and in memory.
-- No authentication. It listens on `127.0.0.1` by default and warns on any other address.
+- No authentication. It listens on `127.0.0.1` by default and warns on any other address. On a loopback address it also refuses requests whose `Host` header is not a local name (DNS rebinding). See `SECURITY.md`.
 - The analysis treats the first 100 seconds of the window as normal, so record healthy traffic for at least that long before the incident.
 - Edges need parent span ids. Spans that lose their parent (sampling, broken propagation) give no edge.
 - Deploys are found from `service.version` only. A service that does not set it, or a deploy that keeps the same version text, is not seen. Rollbacks (a service going back to an older version) are not detected. At most 16 versions per service are remembered, and versions longer than 32 bytes are ignored (both are counted in `GET /status`).
 - Load measured on one laptop (Docker VM, 12 GB): up to 600 simulated users (122 requests a second) with no rejection. A synthetic span flood to find the queue's limit is still to do.
+## Security
+See [`SECURITY.md`](SECURITY.md) for what listens where, what the viewer can and cannot do, and how to report a problem.
+
 ## License
 MIT

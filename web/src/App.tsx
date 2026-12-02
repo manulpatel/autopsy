@@ -287,7 +287,7 @@ export function App() {
           ranking is deterministic, AI text is never trusted without a check.
         </p>
         <p>
-          Built with Kiro: 13 specs, steering rules, hooks, a custom reviewer agent, an MCP server and property
+          Built with Kiro: 14 specs, steering rules, hooks, a custom reviewer agent, an MCP server and property
           tests. See the <code>.kiro</code> folder in the repository.
         </p>
         <p className="footer-mono">Examined in your browser. Nothing leaves this page.</p>

@@ -1,4 +1,4 @@
-# Deploy test layer (live check): the same payment image, restarted with a new
+# Deploy test layer: the same payment image, restarted with a new
 # service.version. Autopsy should record it by itself as a `deploy` change from the
 # traces (source: trace_version), with no webhook and no curl.
 services:

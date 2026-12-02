@@ -219,9 +219,23 @@ pub struct AppState {
     limits: Arc<Limits>,
     clock: Clock,
     snapshots: Option<Arc<SnapshotTarget>>,
+    /// When set, requests whose `Host` header is not a local name get 403.
+    local_host_only: bool,
 }
 
 impl AppState {
+    /// Refuse requests whose `Host` header is not `localhost`, `127.0.0.1`, `[::1]` or
+    /// `host.docker.internal`. Use it when the server listens on a loopback address.
+    ///
+    /// Why: a web page cannot read or write to `127.0.0.1` directly, but an attacker's
+    /// domain can be pointed at `127.0.0.1` after the page loads (DNS rebinding). The
+    /// browser then treats the recorder as the same site and sends any content type.
+    /// The `Host` header still carries the attacker's name, so checking it closes that door.
+    pub fn with_local_host_only(mut self) -> Self {
+        self.local_host_only = true;
+        self
+    }
+
     /// Turn on `POST /snapshot`, writing next to `out`. Without this call the
     /// endpoint answers 409 ("snapshots are off"), so tests and embedders opt in.
     pub fn with_snapshots(mut self, out: &Path, max_files: usize) -> Self {
@@ -275,6 +289,7 @@ pub fn new_state(
         limits: Arc::new(limits),
         clock,
         snapshots: None,
+        local_host_only: false,
     };
     Ok((state, rx, aggregator, snapshot_tx))
 }
@@ -359,6 +374,36 @@ pub fn router(state: AppState) -> Router {
         .route("/snapshot", post(snapshot))
         .route("/status", get(status))
         .with_state(state)
+}
+
+/// Whether the `Host` header names this machine (port ignored, case ignored).
+fn host_is_local(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers.get(axum::http::header::HOST) else {
+        return false;
+    };
+    let Ok(raw) = raw.to_str() else {
+        return false;
+    };
+    let host = raw.trim().to_ascii_lowercase();
+    // `[::1]:4318` keeps its brackets; `name:4318` loses the port.
+    let name = if host.starts_with('[') {
+        host.split(']').next().map(|h| format!("{h}]"))
+    } else {
+        host.split(':').next().map(str::to_owned)
+    };
+    matches!(
+        name.as_deref(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "host.docker.internal")
+    )
+}
+
+/// `Some(403)` when the guard is on and the `Host` header is not local.
+fn refuse_foreign_host(state: &AppState, headers: &HeaderMap) -> Option<Response> {
+    if state.local_host_only && !host_is_local(headers) {
+        bump(&state.counters.rejected_bad_request);
+        return Some((StatusCode::FORBIDDEN, "unexpected Host header").into_response());
+    }
+    None
 }
 
 /// Why a request was refused, and with which status.
@@ -456,6 +501,9 @@ fn gunzip_bounded(compressed: &[u8], limit: usize) -> Result<Vec<u8>, Reject> {
 
 async fn traces(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
     bump(&state.counters.requests);
+    if let Some(refusal) = refuse_foreign_host(&state, &headers) {
+        return refusal;
+    }
     match handle_traces(&state, &headers, body).await {
         Ok(()) => {
             bump(&state.counters.accepted);
@@ -512,6 +560,9 @@ async fn handle_traces(state: &AppState, headers: &HeaderMap, body: Body) -> Res
 
 async fn changes(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
     bump(&state.counters.requests);
+    if let Some(refusal) = refuse_foreign_host(&state, &headers) {
+        return refusal;
+    }
     match handle_change(&state, &headers, body).await {
         Ok(event) => match serde_json::to_vec(&event) {
             Ok(json) => {
@@ -709,6 +760,9 @@ struct SnapshotSummary {
 
 async fn snapshot(State(state): State<AppState>, headers: HeaderMap, body: Body) -> Response {
     bump(&state.counters.requests);
+    if let Some(refusal) = refuse_foreign_host(&state, &headers) {
+        return refusal;
+    }
     match handle_snapshot(&state, &headers, body).await {
         Ok(summary) => match serde_json::to_vec(&summary) {
             Ok(json) => {
@@ -794,7 +848,10 @@ async fn handle_snapshot(
     }
 }
 
-async fn status(State(state): State<AppState>) -> Response {
+async fn status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(refusal) = refuse_foreign_host(&state, &headers) {
+        return refusal;
+    }
     #[derive(Serialize)]
     struct Status<'a> {
         handler: HandlerSnapshot,

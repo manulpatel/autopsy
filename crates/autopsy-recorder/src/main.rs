@@ -374,7 +374,13 @@ async fn run_record(config: Config) -> Result<()> {
         config.listen,
         config.out.display()
     );
-    axum::serve(listener, router(state.clone()))
+    // A loopback server must not answer a page that reached it through DNS rebinding.
+    let guarded = if config.listen.ip().is_loopback() {
+        state.clone().with_local_host_only()
+    } else {
+        state.clone()
+    };
+    axum::serve(listener, router(guarded))
         .with_graceful_shutdown(first_ctrl_c())
         .await
         .context("the HTTP server failed")?;

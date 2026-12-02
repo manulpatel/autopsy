@@ -1,4 +1,4 @@
-# Requirements: 08 — Real-world intake 
+# Requirements: 08 — Real-world intake
 ## Introduction
 Today the recorder only makes a file on Ctrl-C, and every change event is typed
 by hand with `curl`. This spec adds three ways to get closer to real use:

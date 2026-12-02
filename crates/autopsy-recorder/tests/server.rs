@@ -922,3 +922,44 @@ fn a_flag_file_over_the_cap_is_refused() {
     let result = read_flag_file(&path);
     assert!(result.err().is_some_and(|e| e.contains("larger than")));
 }
+
+#[tokio::test]
+async fn a_loopback_recorder_refuses_a_foreign_host_name() {
+    // DNS rebinding: the attacker's page reaches 127.0.0.1 under the attacker's own name.
+    let (state, _task) = spawn_recorder(Limits::default(), clock()).expect("valid limits");
+    let app = router(state.with_local_host_only());
+    let with_host = |host: &str, path: &str| {
+        let mut request = post(path, "application/json", None, b"{}".to_vec());
+        if path == "/status" {
+            *request.method_mut() = axum::http::Method::GET;
+        }
+        request
+            .headers_mut()
+            .insert("host", host.parse().expect("header value"));
+        request
+    };
+    for path in ["/changes", "/snapshot", "/status", "/v1/traces"] {
+        for foreign in [
+            "evil.example",
+            "evil.example:4318",
+            "127.0.0.1.evil.example",
+        ] {
+            let response = send(&app, with_host(foreign, path)).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{foreign} {path}");
+        }
+    }
+    for local in [
+        "127.0.0.1:4318",
+        "localhost:4318",
+        "LOCALHOST",
+        "[::1]:4318",
+        "host.docker.internal:4318",
+    ] {
+        let response = send(&app, with_host(local, "/status")).await;
+        assert_eq!(response.status(), StatusCode::OK, "{local}");
+    }
+    // No Host header at all is refused too.
+    let mut bare = post("/changes", "application/json", None, b"{}".to_vec());
+    bare.headers_mut().remove("host");
+    assert_eq!(send(&app, bare).await.status(), StatusCode::FORBIDDEN);
+}

@@ -1,7 +1,7 @@
 name: pages
 
 # Builds the browser engine (Rust -> WebAssembly) and the static site, then
-# publishes it to GitHub Pages. 
+# publishes it to GitHub Pages.
 # One-time setup in the repo: Settings -> Pages -> Source: "GitHub Actions".
 
 on:

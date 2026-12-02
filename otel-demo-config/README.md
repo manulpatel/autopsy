@@ -81,7 +81,7 @@ make the start of the recording thin (spec 09).
 Open the shop and click around: every click is a trace. The load generator keeps
 users busy even when you do nothing. The demo starts with 5 simulated users
 (`LOCUST_USERS` in the demo's `.env`); `payment` and `checkout` get only about 0.7
-requests a minute at that load, too few to judge . Raise the users in
+requests a minute at that load, too few to judge. Raise the users in
 the load generator page, or set `LOCUST_USERS=50` in `opentelemetry-demo/.env.override`
 and recreate the `load-generator` container. To verify: how many users the Docker VM carries.
 
@@ -215,5 +215,5 @@ at 300 users), not the machine. Users are not requests: 600 users made only 122 
   listens, the collector queues up to 120 batches for our exporter and then drops new
   data. Start the recorder BEFORE the thing you want to record, or receive and discard
   for about 2 minutes first (`scripts/dropout-test.sh` does the latter). The recorder
-  already skips such stale spans when it chooses where a recording starts ,
+  already skips such stale spans when it chooses where a recording starts,
   but a drain keeps the first minutes clean.
