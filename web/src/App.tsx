@@ -176,14 +176,14 @@ export function App() {
         Skip to the case file
       </a>
       <header className="masthead">
-        <div>
-          <h1>
-            <Logo /> AUTOPSY
-          </h1>
-          <p>A flight recorder for microservice incidents. AI postmortems where every claim is checked against the evidence.</p>
-        </div>
+        <h1>
+          <Logo /> AUTOPSY<span className="full-stop" aria-hidden="true" />
+        </h1>
+        <div className="case-label">CASE FILE // {bundle && fileName ? fileName : 'no case open'}</div>
         <div className="engine" role="status">
+          <span className={`status-dot${engineReady ? ' ready' : ''}`} aria-hidden="true" />
           {engineReady ? `engine ready · ${engineText}` : 'starting engine… (reanimating WebAssembly)'}
+          {!engineReady && <span className="scanbar" aria-hidden="true" />}
         </div>
       </header>
       <main id="main">
@@ -268,7 +268,7 @@ export function App() {
 /** A coffin with a lightning bolt: the autopsy table and the monster's spark. Decorative. */
 function Logo() {
   return (
-    <svg className="logo-mark" viewBox="0 0 32 32" width="34" height="34" aria-hidden="true" focusable="false">
+    <svg className="logo-mark" viewBox="0 0 32 32" width="28" height="28" aria-hidden="true" focusable="false">
       <path d="M11 3h10l5 8-4 18H10L6 11z" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
       <path d="M17.5 8l-5 8h4l-2 8 6-9h-4z" fill="currentColor" />
     </svg>

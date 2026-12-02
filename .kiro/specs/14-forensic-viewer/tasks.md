@@ -21,7 +21,7 @@ Order is by value: if time runs out, tasks 1–4 alone give the new look and the
     `:root` (`grep -nE '#[0-9a-fA-F]{3,6}' web/src/styles.css` shows only `:root`
     lines and data URIs).
 
-- [ ] 2. Masthead and states
+- [x] 2. Masthead and states
   - Masthead layout, wordmark, case-file centre label, status with scan bar and
     one-time spark (§5.1). Error, empty and loading states (§5.12).
   - Done when: `engine ready` still appears; reduced motion shows no animation on the
