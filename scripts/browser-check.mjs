@@ -144,6 +144,15 @@ const complex = JSON.parse(await evaluate(`JSON.stringify({
   headline: document.querySelector('.verdict')?.innerText ?? '',
 })`));
 console.log('complex:', JSON.stringify(complex));
+// R8: the structured assertion under each sentence, and trace links from the template.
+const r8 = JSON.parse(await evaluate(`JSON.stringify({
+  claims: document.querySelectorAll('.claim').length,
+  assertions: document.querySelectorAll('.claim .assertion').length,
+  firstType: document.querySelector('.claim .assertion-type')?.innerText ?? '',
+  template: document.querySelector('.trace-template input')?.value ?? '',
+  links: [...document.querySelectorAll('.traces a')].map((a) => a.href),
+})`));
+console.log('r8:', JSON.stringify(r8));
 await shot('complex');
 
 // 6. Markdown export (spec 11): the button exists and is labelled, the download link holds the
@@ -201,6 +210,8 @@ expect(md.href === 'blob:' && md.download === 'complex-outage.md', 'markdown: "D
 expect(md.starts === '# Autopsy incident report\n' && md.tally, 'markdown: the downloaded text is the engine report with the claims tally');
 expect(/Copied|Download \.md/.test(md.status), 'markdown: the copy reports its outcome (copied, or a fallback message)');
 expect(copied.status.startsWith('Copied') && copied.same, 'markdown: with permission, the clipboard holds exactly the downloaded text');
+expect(r8.claims > 0 && r8.assertions === r8.claims && r8.firstType.length > 0, 'R8: every claim shows its structured assertion');
+expect(r8.template.includes('{trace_id}') && r8.links.length > 0 && r8.links.every((h) => /^http:\/\/localhost:8080\/jaeger\/ui\/trace\/[0-9a-f]{32}$/.test(h)), 'R8: example traces link through the template');
 expect(problems.length === 0, 'no console errors');
 ws.close();
 chrome.kill();
