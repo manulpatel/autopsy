@@ -27,7 +27,7 @@ Order is by value: if time runs out, tasks 1–4 alone give the new look and the
   - Done when: `engine ready` still appears; reduced motion shows no animation on the
     scan bar (check in DevTools rendering panel or with the new check in task 8).
 
-- [ ] 3. Vital signs
+- [x] 3. Vital signs
   - `vitals.ts` with `beats`, `beatPath`, `summary` and Vitest tests: amp floor for 0%,
     amp 1 at the peak, `rate === null` gives a flat beat, jitter identical across two
     calls, jitter 0 for non-bad beats, summary text for the real sample's `payment`

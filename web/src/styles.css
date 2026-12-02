@@ -178,12 +178,21 @@ button.link { background: none; border: none; color: var(--brass); padding: 0; m
 /* timeline */
 .timeline { margin-top: 10px; }
 .timeline-head { display: flex; justify-content: space-between; color: var(--muted); font-size: 0.85rem; gap: 12px; flex-wrap: wrap; }
-.chart { width: 100%; height: 84px; background: color-mix(in srgb, var(--void) 60%, transparent); border: 1px solid var(--steel); border-radius: 2px; margin-top: 6px; }
-.axis { stroke: var(--steel); }
-.rate-line { fill: none; stroke: var(--oxide); stroke-width: 2; }
-.onset-line { stroke: var(--brass); stroke-dasharray: 4 3; }
+/* Vital signs: the heartbeat line (components/VitalSigns.tsx). */
+.vitals-box { width: 100%; min-width: 0; margin-top: 6px; }
+.onset-line { stroke: var(--brass); stroke-dasharray: 3 3; }
 .onset-text { fill: var(--brass); font: 10px var(--font-mono); }
-.playhead { stroke: var(--bone); stroke-width: 2; }
+.vitals { display: block; max-width: 100%; background: color-mix(in srgb, var(--void) 60%, transparent); outline: 1px solid var(--steel); outline-offset: -1px; border-radius: 2px; }
+.vitals-grid { stroke: var(--steel); stroke-width: 1; opacity: 0.6; }
+.beat { fill: none; stroke: var(--surgical); stroke-width: 1.6; stroke-linejoin: round; }
+.beat-bad { fill: none; stroke: var(--oxide); stroke-width: 1.8; stroke-linejoin: round; }
+.beat-none { fill: none; stroke: var(--edge-ui); stroke-width: 1.2; stroke-dasharray: 3 4; }
+.vitals-future { opacity: 0.35; }
+.vitals-label { fill: var(--muted); font: 10px var(--font-mono); }
+/* A dark outline behind every label so a line crossing it never makes it unreadable. */
+.vitals text { paint-order: stroke; stroke: var(--void); stroke-width: 3px; stroke-linejoin: round; }
+.vitals-peak { fill: var(--oxide-ink); font: 600 10px var(--font-mono); }
+.playhead { stroke: var(--bone); stroke-width: 1.5; }
 .change-tick { stroke: var(--edge-ui); stroke-width: 3; }
 .change-tick.suspect { stroke: var(--brass); }
 input[type='range'] { width: 100%; margin-top: 8px; accent-color: var(--brass); }
