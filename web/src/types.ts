@@ -160,3 +160,6 @@ export interface SampleIndexEntry {
   bundle: string;
   postmortems: { label: string; file: string }[];
 }
+
+/** The landing page's specimen. `loading` until the engine has read it; null if it could not. */
+export type SpecimenData = { bundle: BundleJson; report: Report } | null | 'loading';

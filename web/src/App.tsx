@@ -10,9 +10,11 @@ import { Timeline } from './components/Timeline';
 import { analyze, checkClaims, inspect, loadEngine, version } from './engine';
 import { clock } from './graph';
 import { loadTemplate, saveTemplate } from './traceLinks';
-import type { BundleJson, ClaimResult, Report, SampleIndexEntry } from './types';
+import type { BundleJson, ClaimResult, Report, SampleIndexEntry, SpecimenData } from './types';
 
 const SAMPLES = `${import.meta.env.BASE_URL}samples/`;
+/** The real recording the landing page draws as its specimen. */
+const SPECIMEN_BUNDLE = 'real-payment-failure.autopsy';
 
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -41,6 +43,7 @@ export function App() {
   const [pmError, setPmError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
+  const [specimen, setSpecimen] = useState<SpecimenData>('loading');
 
   // Start the Rust engine (WebAssembly) and fetch the sample list.
   useEffect(() => {
@@ -55,6 +58,26 @@ export function App() {
       .then(setSamples)
       .catch(() => setSamples([]));
   }, []);
+
+  // The landing page's specimen: the real recording, read and analysed by the engine. A
+  // failure only hides the drawing; the hero copy and buttons do not depend on it.
+  useEffect(() => {
+    if (!engineReady) return;
+    let live = true;
+    fetch(`${SAMPLES}${SPECIMEN_BUNDLE}`)
+      .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .then((buf) => {
+        const b = new Uint8Array(buf);
+        const data = { bundle: inspect(b), report: analyze(b, []) };
+        if (live) setSpecimen(data);
+      })
+      .catch(() => {
+        if (live) setSpecimen(null);
+      });
+    return () => {
+      live = false;
+    };
+  }, [engineReady]);
 
   // A new bundle: read it, analyze it, jump to the incident, chart the culprit.
   useEffect(() => {
@@ -194,7 +217,9 @@ export function App() {
         </div>
       )}
 
-      {!bundle && <Landing samples={samples} onOpen={(e, pm) => void loadSample(e, pm)} onFiles={(f) => void loadFiles(f)} />}
+      {!bundle && (
+        <Landing samples={samples} specimen={specimen} onOpen={(e, pm) => void loadSample(e, pm)} onFiles={(f) => void loadFiles(f)} />
+      )}
 
       {bundle && report && (
         <>

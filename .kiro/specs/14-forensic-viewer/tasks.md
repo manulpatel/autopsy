@@ -43,7 +43,7 @@ Order is by value: if time runs out, tasks 1–4 alone give the new look and the
     red, the edge `checkout -> payment` stutters, `chg-1` hangs over `payment`; keyboard
     selection still works (Tab, Enter).
 
-- [ ] 5. Hero specimen
+- [x] 5. Hero specimen
   - `usePlayback.ts` with the pause rules (§7.1). `Specimen.tsx`. Specimen data loaded
     in `App.tsx` (§7.1 "Data loading"). Hero layout, eyebrow, headline, facts strip,
     caption (§5.2). Stage label, scanner sweep, loading and failure states.
@@ -52,7 +52,7 @@ Order is by value: if time runs out, tasks 1–4 alone give the new look and the
     renamed away (local test only, restore it) the hero still shows copy and buttons
     with no error.
 
-- [ ] 6. Landing sections
+- [x] 6. Landing sections
   - Procedure steps (§5.3), stitched six-parts strip (§5.4), case-file drawers (§5.5).
   - Done when: 3 `.step`, 6 `.parts li`, tags unchanged; no sideways scroll at 360 px.
 
