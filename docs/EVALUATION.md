@@ -96,6 +96,39 @@ by the runner in each batch's `summary.md`.
   recording its caller-side calls were also missing for the whole normal period; the
   cause is not known (to verify with a live rerun).
 
+## Final batch (all fixes), and what went wrong with it
+The 28 scenarios were run once more at 400 users with the current recorder and engine
+(`full-7`, 14:30 to 19:57). 22 recordings were valid. The same 22 recordings, scored
+with each version of the engine, against the answers written before the first run:
+
+| Engine | Real fault sites found | False fault sites |
+|---|---|---|
+| before spec 10 (15-point error rule only) | 16 of 27 | 42 |
+| + spec 10 (partial faults) | 20 of 27 | 42 |
+| + spec 12 (quiet consequences) | 20 of 27 | 40 |
+| + spec 13 and the Kafka edge fix (current) | 20 of 27 | 38 |
+
+Honest reading: partial-fault detection is the big gain (+4 sites, no new false ones).
+Specs 12 and 13 trim false sites by 4 here, less than on the earlier sets, because the
+remaining false sites are mostly small latency shifts in services that share a busy
+system (email, cart, product-catalog, ad), which none of the rules address.
+
+Six recordings are INVALID and not scored: no-fault, slow-shipping, flapping,
+kafka-dead, catalog-cascade, kafka-throttle. Causes: a gap in traffic (3), a flag
+change that ran minutes late (2: 379 s and 364 s), and 20 s without traffic once. The
+first scenario of every batch so far (no-fault) had a 60 to 90 s gap at its start; the
+cause is not found. Most of the others coincide with my own builds, browser checks and
+model sessions on the same laptop while the batch ran, and with one shop outage
+(17:27, recovered by the runner's wait). That is a likely cause, not a proven one. The
+runner did its job: it refused to score them.
+
+**A contamination effect, found because Kafka edges now exist.** After `kafka-throttle`
+(the consumer takes 3 s a message), the consumers catch up on a backlog: the edge
+checkout to the Kafka consumers carried 62,709 calls in that recording, then 253,436 in
+the next one (`email-leak`) and 611,701 in `image-slow`, against about 4,000 in a
+normal recording. Scenarios that run after it are not clean. The runner should wait for
+the consumers to drain, or run `kafka-throttle` last.
+
 ## Load and capacity
 On one laptop (Docker VM with 12 GB and 10 CPUs):
 
