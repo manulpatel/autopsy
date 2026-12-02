@@ -8,4 +8,7 @@
 - [x] 6. `readable()` for engine text, with tests.
 - [x] 7. Independent review of screenshots; fix what it found (misworded badge, raw unix
       times, zero pills, long sub-headings, chart label overlap).
-- [x] 8. Browser check updated and passing; README screenshots and `docs/DESIGN.md` redone.
+- [x] 8. Theme pass: blood red brand, ember orange for changes, violet for unverifiable;
+      `chain.ts` and the "what happened" flow, verdict bar, score bars, drawn "how it works";
+      the trace-link template (defaulting to localhost) removed.
+- [x] 9. Browser check updated and passing; README screenshots and `docs/DESIGN.md` redone.

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Claims } from './components/Claims';
 import { Evidence } from './components/Evidence';
+import { FailureChain } from './components/FailureChain';
 import { ExportMarkdown } from './components/ExportMarkdown';
 import { Landing } from './components/Landing';
 import { ServiceGraph } from './components/ServiceGraph';
@@ -8,7 +9,6 @@ import { Suspects } from './components/Suspects';
 import { Timeline } from './components/Timeline';
 import { analyze, checkClaims, inspect, loadEngine, version } from './engine';
 import { clock, readable } from './graph';
-import { loadTemplate, saveTemplate } from './traceLinks';
 import type { BundleJson, ClaimResult, Report, SampleIndexEntry, SpecimenData } from './types';
 
 const SAMPLES = `${import.meta.env.BASE_URL}samples/`;
@@ -41,11 +41,6 @@ export function App() {
   const editPm = (text: string) => {
     setPmText(text);
     setActivePm(null);
-  };
-  const [traceTemplate, setTraceTemplate] = useState(loadTemplate);
-  const changeTraceTemplate = (template: string) => {
-    setTraceTemplate(template);
-    saveTemplate(template);
   };
   const [results, setResults] = useState<ClaimResult[] | null>(null);
   const [pmError, setPmError] = useState<string | null>(null);
@@ -297,6 +292,8 @@ export function App() {
               {bytes && <ExportMarkdown bytes={bytes} postmortemText={pmText} excluded={excluded} fileName={fileName} />}
             </section>
 
+            <FailureChain bundle={bundle} report={report} onSelect={setSelected} />
+
             <div className="case-row">
               <Claims
                 text={pmText}
@@ -337,7 +334,7 @@ export function App() {
                 <Timeline bundle={bundle} report={report} service={selected} index={index} onIndex={setIndex} />
               </section>
               <div className="side">
-                <Evidence report={report} service={selected} traceTemplate={traceTemplate} onTraceTemplate={changeTraceTemplate} />
+                <Evidence report={report} service={selected} />
               </div>
             </div>
           </>

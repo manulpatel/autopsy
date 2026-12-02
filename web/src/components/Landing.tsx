@@ -1,4 +1,5 @@
 import type { SampleIndexEntry, SpecimenData } from '../types';
+import { HowItWorks } from './HowItWorks';
 import { Specimen } from './Specimen';
 
 interface Props {
@@ -10,12 +11,6 @@ interface Props {
 
 /** The recording of the real demo; the two main buttons open this one. */
 const REAL_BUNDLE = 'real-payment-failure.autopsy';
-
-const STEPS: { title: string; text: string }[] = [
-  { title: 'Record', text: 'Traces and the changes around them, such as flag flips and deploys, go into one small file.' },
-  { title: 'Write', text: 'An AI agent (here Kiro, over MCP) reads the file and writes the postmortem as claims.' },
-  { title: 'Check', text: 'The engine checks every claim against the file: supported, contradicted or unverifiable.' },
-];
 
 /** The first screen: what this is in one sentence, then the best example in one click. */
 export function Landing({ samples, specimen, onOpen, onFiles }: Props) {
@@ -56,19 +51,7 @@ export function Landing({ samples, specimen, onOpen, onFiles }: Props) {
         <h2 id="how-title" className="section-title">
           How it works
         </h2>
-        <ol className="steps-row">
-          {STEPS.map((s, i) => (
-            <li key={s.title} className="step">
-              <span className="step-no" aria-hidden="true">
-                {i + 1}
-              </span>
-              <div>
-                <strong>{s.title}</strong>
-                <p>{s.text}</p>
-              </div>
-            </li>
-          ))}
-        </ol>
+        <HowItWorks />
       </section>
 
       <section className="cases" aria-labelledby="cases-title">

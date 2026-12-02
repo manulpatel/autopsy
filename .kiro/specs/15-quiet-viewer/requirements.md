@@ -31,6 +31,13 @@ do not change.
 9. Colour SHALL carry meaning only: one accent for interaction, red, amber and green for
    states. Two typefaces (IBM Plex Sans, IBM Plex Mono), bundled.
 10. The page SHALL NOT list technologies; Kiro and MCP are named once, where they do the work.
-11. Every existing browser check SHALL keep passing in substance (verdict counts, wording
+11. The case view SHALL start with a "what happened" flow computed from the report: the
+    top suspect change, the service that broke first, the broken services that call it,
+    and the recovery when the change was undone. The claims SHALL have a verdict bar, the
+    suspects a score bar, and each "how it works" step a small drawing.
+12. Blood red SHALL be the brand colour and mean failure; ember orange SHALL mark changes
+    and clickable things; violet SHALL mean unverifiable. Text colours SHALL keep 4.5:1.
+13. The viewer SHALL NOT link to a tracing tool or to any localhost address.
+14. Every existing browser check SHALL keep passing in substance (verdict counts, wording
     mismatches, Markdown export, trace links, reduced motion, no foreign requests, no
     sideways scroll at 390 and 360 px), updated to the new structure.

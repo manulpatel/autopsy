@@ -1,17 +1,13 @@
 import { clock, micros, percent } from '../graph';
 import type { Report } from '../types';
-import { traceUrl } from '../traceLinks';
 
 interface Props {
   report: Report;
   service: string | null;
-  /** Where a trace can be opened, for example the reader's Jaeger. Kept in this browser only. */
-  traceTemplate: string;
-  onTraceTemplate: (template: string) => void;
 }
 
 /** The numbers behind the verdict for one service. */
-export function Evidence({ report, service, traceTemplate, onTraceTemplate }: Props) {
+export function Evidence({ report, service }: Props) {
   const info = report.services.find((s) => s.service === service);
   if (!info) {
     return (
@@ -87,32 +83,15 @@ export function Evidence({ report, service, traceTemplate, onTraceTemplate }: Pr
       )}
       {info.example_traces.length > 0 && (
         <details className="more">
-          <summary>Example failed traces ({info.example_traces.length})</summary>
+          <summary>Example failed trace ids ({info.example_traces.length})</summary>
+          <p className="hint">Paste one into your own tracing tool.</p>
           <ul className="traces">
-            {info.example_traces.map((t) => {
-              const href = traceUrl(traceTemplate, t);
-              return (
-                <li key={t}>
-                  <code>{t}</code>
-                  {href && (
-                    <a href={href} target="_blank" rel="noopener noreferrer">
-                      open
-                    </a>
-                  )}
-                </li>
-              );
-            })}
+            {info.example_traces.map((t) => (
+              <li key={t}>
+                <code>{t}</code>
+              </li>
+            ))}
           </ul>
-          <label className="trace-template">
-            <span className="muted small-text">Link template for your tracing UI (kept in this browser)</span>
-            <input
-              type="text"
-              value={traceTemplate}
-              onChange={(ev) => onTraceTemplate(ev.target.value)}
-              spellCheck={false}
-              aria-label="Trace link template"
-            />
-          </label>
         </details>
       )}
     </section>

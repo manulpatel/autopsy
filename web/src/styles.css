@@ -1,29 +1,33 @@
 /* Autopsy viewer. Rules: docs/DESIGN.md and .kiro/steering/visual-design.md.
-   Colours live ONLY in :root. One accent (blue) for interaction; red, amber and green
-   only for states. Contrast numbers are in docs/DESIGN.md. */
+   Colours live ONLY in :root. Warm black and bone for the page; blood red is the brand and
+   means failure; ember orange marks changes and anything you can click; violet means
+   unverifiable; green means supported. Contrast numbers are in docs/DESIGN.md. */
 :root {
   /* surfaces */
-  --bg: #0f1114;
-  --surface: #16191d;
-  --surface-2: #1c2025;
-  --border: #262b31;
-  --border-strong: #3b424b;
+  --bg: #0e0c0c;
+  --surface: #161313;
+  --surface-2: #1c1818;
+  --border: #2a2323;
+  --border-strong: #433a3a;
   /* text */
-  --text: #e8eaed;
-  --text-2: #a7aeb7;
-  --text-3: #868e98;
-  /* interaction */
-  --accent: #7aa7ff;
-  /* states */
-  --red: #f2716b;
-  --red-line: #e5534b;
-  --red-bg: #2b1517;
+  --text: #ece6dc;
+  --text-2: #b4aba0;
+  --text-3: #948a80;
+  /* brand and interaction */
+  --accent: #f2975a; /* ember: changes, links, focus, selection */
+  --blood: #d6453d; /* brand and failure, for shapes */
+  --red: #f2766c; /* failure, for text */
+  --red-line: #d6453d;
   --red-solid: #c93c37; /* filled tag behind white text: 5.0:1 */
-  --amber: #e0a84f;
-  --amber-bg: #2a2111;
-  --green: #57c38f;
-  --green-bg: #11261b;
-  --bar: #4b535d;
+  --red-bg: #2a1313;
+  /* states */
+  --amber: #dcb64e;
+  --amber-bg: #2a2411;
+  --violet: #bba6ea;
+  --violet-bg: #211a31;
+  --green: #78c79d;
+  --green-bg: #12231a;
+  --bar: #5a504d;
   /* type */
   --font-text: 'IBM Plex Sans', -apple-system, 'Segoe UI', Roboto, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, Menlo, monospace;
@@ -33,11 +37,14 @@
 
 * { box-sizing: border-box; }
 html { background: var(--bg); }
-body { margin: 0; min-height: 100vh; background: var(--bg); color: var(--text); font: 15px/1.55 var(--font-text); -webkit-font-smoothing: antialiased; }
+/* One static red glow at the top right, and a blood-red hairline across the very top. Both scroll away with the page. */
+body { margin: 0; min-height: 100vh; background: radial-gradient(900px 520px at 80% -80px, color-mix(in srgb, var(--blood) 14%, transparent), transparent 70%) no-repeat, var(--bg);
+  border-top: 2px solid var(--blood); color: var(--text); font: 15px/1.55 var(--font-text); -webkit-font-smoothing: antialiased; }
 h1, h2, h3 { margin: 0; font-weight: 600; }
 h3 { font-size: 0.9rem; margin: 18px 0 6px; color: var(--text-2); }
 p { margin: 0; }
 a { color: var(--accent); text-underline-offset: 2px; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 code, .mono { font-family: var(--font-mono); font-size: 0.88em; }
 code { color: var(--text); word-break: break-all; }
 .muted { color: var(--text-2); }
@@ -56,7 +63,7 @@ code { color: var(--text); word-break: break-all; }
 .brand-button { all: unset; display: inline-flex; align-items: center; cursor: pointer; }
 .brand-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
 .logo-mark { color: var(--text); margin-right: 8px; }
-.logo-mark path:last-child { fill: var(--accent); }
+.logo-mark path:last-child { fill: var(--blood); }
 .file-name { color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .topbar-right { margin-left: auto; display: flex; align-items: center; gap: 20px; font-size: 0.85rem; flex: none; }
 .topbar-right a { color: var(--text-2); text-decoration: none; }
@@ -89,6 +96,7 @@ button.text.inline { padding: 0; font-size: inherit; }
 .tag.bad { color: var(--red); border-color: var(--red-line); background: var(--red-bg); }
 .pill { display: inline-flex; align-items: center; font-size: 0.8rem; border: 1px solid var(--border-strong); color: var(--text-3); border-radius: 999px; padding: 1px 10px; }
 .pill.ok { color: var(--green); border-color: color-mix(in srgb, var(--green) 45%, transparent); background: var(--green-bg); }
+.pill.maybe { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 45%, transparent); background: var(--violet-bg); }
 .pill.warn { color: var(--amber); border-color: color-mix(in srgb, var(--amber) 45%, transparent); background: var(--amber-bg); }
 .pill.bad { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent); background: var(--red-bg); }
 
@@ -98,7 +106,7 @@ button.text.inline { padding: 0; font-size: inherit; }
 .hero { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 56px; align-items: center; padding: 64px 0 72px; }
 .hero.no-specimen { grid-template-columns: minmax(0, 1fr); }
 .hero h2 { font-size: clamp(2.2rem, 3.6vw, 3.1rem); line-height: 1.1; letter-spacing: -0.02em; margin-bottom: 20px; }
-.hero-q { display: block; color: var(--text-2); }
+.hero-q { display: block; color: var(--red); }
 .lead { font-size: 1.08rem; color: var(--text-2); max-width: 46ch; margin-bottom: 28px; }
 .cta-row { display: flex; flex-wrap: wrap; gap: 10px; }
 .hero .hint { margin-top: 14px; }
@@ -112,11 +120,6 @@ button.text.inline { padding: 0; font-size: inherit; }
 
 .section-title { font-size: 1.15rem; margin-bottom: 4px; }
 .how { border-top: 1px solid var(--border); padding: 40px 0; }
-.steps-row { list-style: none; padding: 0; margin: 18px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 32px; }
-.step { display: flex; gap: 14px; }
-.step-no { flex: none; width: 26px; height: 26px; border-radius: 999px; border: 1px solid var(--border-strong); color: var(--text-2); display: grid; place-items: center; font: 500 12px var(--font-mono); }
-.step strong { display: block; margin-bottom: 2px; }
-.step p { color: var(--text-2); font-size: 0.92rem; }
 
 .cases { border-top: 1px solid var(--border); padding: 40px 0 8px; }
 .section-head { display: flex; justify-content: space-between; align-items: center; gap: 16px; margin-bottom: 14px; }
@@ -171,8 +174,8 @@ details.claim-body[open] .claim-detail { margin-top: 6px; }
 .badge { justify-self: start; align-self: start; font-size: 0.78rem; font-weight: 600; padding: 2px 8px; border-radius: 4px; white-space: nowrap; }
 .badge.supported { color: var(--green); background: var(--green-bg); }
 .badge.contradicted { color: var(--red); background: var(--red-bg); }
-.badge.unverifiable { color: var(--amber); background: var(--amber-bg); }
-.badge.wording { color: var(--amber); background: var(--amber-bg); }
+.badge.unverifiable { color: var(--violet); background: var(--violet-bg); }
+.badge.wording { color: var(--violet); background: var(--violet-bg); }
 /* A symbol beside the word, so the meaning never rests on colour alone. */
 .badge.supported::before { content: '\2713\00a0'; content: '\2713\00a0' / ''; }
 .badge.contradicted::before { content: '\2715\00a0'; content: '\2715\00a0' / ''; }
@@ -183,7 +186,7 @@ details.claim-body[open] .claim-detail { margin-top: 6px; }
 .claim.contradicted .claim-detail { color: var(--text); }
 .assertion { display: flex; flex-wrap: wrap; gap: 2px 10px; margin-top: 3px; font: 0.76rem var(--font-mono); color: var(--text-3); }
 .assertion-type { color: var(--text-2); }
-.wording-mismatch { margin-top: 6px; font-size: 0.86rem; color: var(--amber); }
+.wording-mismatch { margin-top: 6px; font-size: 0.86rem; color: var(--violet); }
 .empty { border: 1px dashed var(--border-strong); border-radius: var(--radius); padding: 16px; }
 
 textarea { width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 10px; font: 12px/1.5 var(--font-mono); margin-top: 8px; }
@@ -213,9 +216,7 @@ textarea { width: 100%; background: var(--bg); color: var(--text); border: 1px s
 .numbers td { font-family: var(--font-mono); font-size: 0.85rem; }
 .steps, .traces { list-style: none; padding: 0; margin: 0; font-size: 0.88rem; }
 .steps li, .traces li { padding: 2px 0; }
-.traces li { display: flex; gap: 10px; align-items: baseline; }
-.trace-template { display: grid; gap: 4px; margin-top: 10px; }
-.trace-template input { width: 100%; font: 0.8rem var(--font-mono); background: var(--bg); color: var(--text); border: 1px solid var(--border-strong); border-radius: var(--radius); padding: 6px 8px; }
+.traces li { padding: 2px 0; }
 
 /* Service map */
 .scroll-x { overflow-x: auto; }
@@ -270,15 +271,84 @@ input[type='range'] { width: 100%; margin: 8px 0 0; accent-color: var(--accent);
 
 footer { color: var(--text-3); font-size: 0.8rem; border-top: 1px solid var(--border); margin-top: 40px; padding-top: 18px; }
 
+/* ===== How it works: three small drawings ===== */
+.how-cards { list-style: none; padding: 0; margin: 20px 0 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
+.how-card { position: relative; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 16px 18px 18px; }
+.how-card h3 { margin: 10px 0 4px; color: var(--text); font-size: 1rem; display: flex; align-items: center; gap: 10px; }
+.how-card p { color: var(--text-2); font-size: 0.9rem; }
+.step-no { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 999px; background: var(--red-solid); color: #fff; font: 500 12px var(--font-mono); }
+.how-art svg { display: block; width: 100%; height: auto; max-height: 130px; }
+/* A small arrow in the gap between two cards. */
+.how-next { position: absolute; top: 56px; right: -24px; width: 24px; height: 14px; transform: translateY(-50%); background: no-repeat center / 14px 14px url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='14' height='14' viewBox='0 0 14 14'%3E%3Cpath d='M2 7h9M7 3l4 4-4 4' fill='none' stroke='%23948a80' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"); }
+.art-box { fill: var(--surface-2); stroke: var(--border-strong); stroke-width: 1; }
+.art-box.ai { stroke: var(--violet); fill: var(--violet-bg); }
+.art-line { fill: var(--border-strong); }
+.art-flow { fill: none; stroke: var(--border-strong); stroke-width: 1.4; }
+.art-flow.bad { stroke: var(--red-line); }
+.art-arrow { fill: none; stroke: var(--text-3); stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+.art-change { fill: var(--accent); }
+.art-file { fill: var(--surface-2); stroke: var(--text-2); stroke-width: 1.4; stroke-linejoin: round; }
+.art-fold { fill: none; stroke: var(--text-2); stroke-width: 1.4; stroke-linejoin: round; }
+.art-text { fill: var(--text-2); font: 500 11px var(--font-mono); }
+.art-spark { fill: var(--violet); }
+.art-verdict { stroke-width: 1.4; }
+.art-verdict.ok { fill: var(--green-bg); stroke: var(--green); }
+.art-verdict.bad { fill: var(--red-bg); stroke: var(--red-line); }
+.art-verdict.maybe { fill: var(--violet-bg); stroke: var(--violet); }
+.art-mark { fill: none; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.art-verdict.ok + .art-mark { stroke: var(--green); }
+.art-verdict.bad + .art-mark { stroke: var(--red); }
+.art-q { fill: var(--violet); font: 600 17px var(--font-mono); }
+
+/* ===== What happened: the incident as a flow ===== */
+.chain { padding: 14px 18px; margin-bottom: 20px; }
+.chain-flow { list-style: none; margin: 0; padding: 0; display: flex; align-items: stretch; gap: 8px; }
+.chain-step { flex: 1 1 0; min-width: 0; display: flex; flex-direction: column; gap: 3px; padding: 10px 14px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-2); }
+.chain-arrow { flex: none; display: grid; place-items: center; color: var(--text-3); }
+.chain-kind { display: inline-flex; align-items: center; gap: 6px; font-size: 0.74rem; letter-spacing: 0.06em; text-transform: uppercase; color: var(--text-3); }
+.chain-main { font-size: 0.95rem; font-weight: 500; overflow-wrap: anywhere; }
+.chain-sub { font-size: 0.82rem; color: var(--text-2); }
+.chain-step.change { border-top: 2px solid var(--accent); }
+.chain-step.change .chain-kind { color: var(--accent); }
+.chain-step.change code { color: var(--accent); }
+.chain-step.root { border-top: 2px solid var(--red-line); background: var(--red-bg); }
+.chain-step.root .chain-kind { color: var(--red); }
+.chain-step.spread { border-top: 2px solid color-mix(in srgb, var(--red-line) 55%, var(--border)); }
+.chain-step.spread .chain-kind { color: var(--text-2); }
+.chain-step.recovery { border-top: 2px solid var(--green); }
+.chain-step.recovery .chain-kind { color: var(--green); }
+.chain-step.recovery.none, .chain-step.recovery.no_data { border-top-color: var(--border-strong); }
+button.chain-link { all: unset; cursor: pointer; color: var(--text); font-weight: 500; text-decoration: underline; text-decoration-color: var(--text-3); text-underline-offset: 3px; }
+button.chain-link:hover { color: var(--accent); text-decoration-color: var(--accent); }
+button.chain-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+.chain-step.root button.chain-link { font-size: 1.15rem; }
+
+/* Verdict bar and suspect score bar */
+.verdict-bar { display: flex; height: 6px; border-radius: 999px; overflow: hidden; background: var(--border); margin: 4px 0 8px; gap: 2px; }
+.verdict-bar .seg { display: block; height: 100%; }
+.seg.ok { background: var(--green); }
+.seg.bad { background: var(--red-line); }
+.seg.maybe { background: var(--violet); }
+.score { height: 3px; background: var(--border); border-radius: 999px; margin-top: 8px; max-width: 220px; }
+.score i { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
+
 /* ===== Narrower screens (desktop first; phones still work) ===== */
 @media (max-width: 1100px) {
   .case-row { grid-template-columns: minmax(0, 1fr); }
   .side { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
 }
+@media (max-width: 1000px) {
+  .chain-flow { flex-wrap: wrap; }
+  .chain-step { flex: 1 1 200px; }
+  .chain-arrow { display: none; }
+}
 @media (max-width: 900px) {
+  .how-cards { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .how-next { display: none; }
   .hero { grid-template-columns: minmax(0, 1fr); gap: 32px; padding: 32px 0 40px; }
-  .steps-row { grid-template-columns: minmax(0, 1fr); gap: 16px; }
-  .sample { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+  
+  .sample { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .sample button { justify-self: start; }
   .sample-buttons { justify-content: flex-start; }
   .case-head { flex-direction: column; align-items: flex-start; }
   .export { justify-content: flex-start; }

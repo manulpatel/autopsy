@@ -11,9 +11,13 @@ Full rules and the reasons: `docs/DESIGN.md`. Short form:
 - One primary (filled) button per screen. Everything else is outlined or a text link.
 - Each panel: a title and at most one line of help. Details open on click. Never add an
   explainer paragraph, a legend block or a second sub-heading.
-- Colours only through the tokens in `:root` of `web/src/styles.css`. Blue accent for
-  interaction only. Red, amber and green only for states. No gradients, glow, grain,
-  grids, theme words or decorative motion.
+- Colours only through the tokens in `:root` of `web/src/styles.css`. Blood red is the
+  brand and means failure; ember orange means a change or something clickable; violet
+  means unverifiable; green means supported. One static red glow at the top of the page
+  is the only gradient. No grain, grids, theme words or decorative motion.
+- Prefer a small computed card or chart to a paragraph. Every card is built from the
+  report; drawings that explain an idea carry no numbers.
+- Never build a link to a tracing tool or any localhost address.
 - Two typefaces: IBM Plex Sans (text) and IBM Plex Mono (ids, numbers, times). Bundled.
 - Every drawn shape comes from the bundle or the report. Charts use a fixed 0 to 100%
   scale; nothing is drawn for data that is not there.

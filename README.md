@@ -9,6 +9,8 @@ engine, running in your browser as WebAssembly, check every claim.
 
 ![The landing page: an AI wrote your postmortem, is it true?](docs/img/landing.png)
 
+![A case: what happened, then every claim checked against the recording](docs/img/case.png)
+
 ![A draft written from memory: three claims contradicted by the recording, one unverifiable](docs/img/wrong-claim.png)
 
 Design rules: [`docs/DESIGN.md`](docs/DESIGN.md).

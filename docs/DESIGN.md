@@ -21,12 +21,14 @@ follows; `.kiro/steering/visual-design.md` is the same list in short form, for K
 | One primary action per screen | One filled button on the landing page. Everything else is outlined or a text link |
 | Progressive disclosure | Each panel has a title and at most one line of help. A supported claim shows its sentence only; its structured check and the engine's reasoning open on click. Contradicted, unverifiable and misworded claims show the reasoning at once, because that is where the problem is. Traces, the postmortem JSON and the "not suspects" list are collapsed |
 | Use the width | Desktop first: content up to 1360 px, two columns (main panel and a 400 px side column). Below 1100 px the columns stack; below 560 px the map scrolls sideways inside its own box |
-| Colour means something | Neutral graphite surfaces. One accent (blue) for interaction: links, focus, selection, changes. Red only for failing or contradicted, amber only for unverifiable or wording, green only for supported and high confidence. No decorative colour, no gradients, no glow |
+| Colour means something | Warm black and bone for the page. **Blood red** is the brand (the logo spark, the hairline across the top, the question "Is it true?", the step numbers) and also means failure, so a red thing on this page is either the brand or something broken. **Ember orange** marks changes and anything you can click. **Violet** means unverifiable or a wording mismatch (and the AI in the drawings). **Green** means supported. Amber is kept for a service that is slightly worse. No gradients except one static red glow at the top right, no grain, no animation except the replay |
 | Two typefaces | IBM Plex Sans for text, IBM Plex Mono for ids, numbers and times. Both bundled with the site |
+| Cards and drawings | Each is computed from the report or explains an idea without numbers. "What happened" is a four-step flow (change, broke first, spread to, undone) from `chain.ts`; the claims have a verdict bar; each suspect has a score bar; "How it works" has one small drawing per step. Nothing shows a number the data does not hold |
 | Honest charts | The error-rate chart draws one bar per 10-second bucket on a fixed 0 to 100% scale. A 0% bucket draws nothing, a bucket without requests is a thin grey mark, nothing is invented to look alive |
 | Readable engine text | Engine and bundle text shows clock times next to unix seconds and real arrows (`→`). The AI's own sentences are shown exactly as written, because that is what the wording check compares |
 | Hide zero | The claim tally shows only non-zero counts ("10 claims · 10 supported") |
 | Plain words | No theme vocabulary in the interface. The product name and the logo carry the identity |
+| No localhost links | The viewer never builds a link to a tracing tool (an earlier template defaulted to `localhost:8080` and looked broken). Example trace ids are shown as plain text to copy |
 | No technology list | The page names Kiro and MCP once, where they do the work (step 2). The stack is in the README |
 | Motion | Only the landing-page replay (one bucket every 350 ms, pauses on hover, off-screen and in a hidden tab). Under `prefers-reduced-motion` it shows one still frame |
 
@@ -35,16 +37,17 @@ Text needs 4.5:1, controls and the focus ring 3:1.
 
 | Pair | Ratio |
 |---|---|
-| text `#e8eaed` on surface `#16191d` | 14.6 |
-| secondary text `#a7aeb7` on surface | 7.9 |
-| tertiary text `#868e98` on surface / on a node `#1c2025` | 5.3 / 4.9 |
-| accent `#7aa7ff` on surface | 7.4 |
-| red `#f2716b` on its tint `#2b1517` | 6.0 |
-| amber `#e0a84f` on its tint `#2a2111` | 7.5 |
-| green `#57c38f` on its tint `#11261b` | 7.3 |
-| ROOT tag: white on `#c93c37` | 5.0 |
-| primary button text `#0f1114` on `#e8eaed` | 15.7 |
-| control border `#3b424b` on surface | 1.7 (decoration: every control also has a visible text label) |
+| bone `#ece6dc` on surface `#161313` | 14.9 |
+| secondary text `#b4aba0` on surface | 8.2 |
+| tertiary text `#948a80` on surface / on a node `#1c1818` | 5.5 / 5.2 |
+| ember `#f2975a` on surface | 8.2 |
+| red text `#f2766c` on surface / on its tint `#2a1313` | 6.7 / 6.3 |
+| violet `#bba6ea` on its tint `#211a31` | 7.8 |
+| green `#78c79d` on its tint `#12231a` | 8.2 |
+| amber `#dcb64e` on its tint `#2a2411` | 8.0 |
+| white on `#c93c37` (step numbers, ROOT tag) | 5.0 |
+| primary button `#0e0c0c` on bone | 15.7 |
+| blood `#d6453d` for shapes on surface | 4.2 (shapes only, never text) |
 
 Computed with the WCAG relative-luminance formula from the hex values in `web/src/styles.css`.
 

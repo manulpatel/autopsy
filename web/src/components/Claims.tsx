@@ -71,13 +71,14 @@ export function Claims({ text, onText, results, error, available, active, onLoad
             <span className="tally-total">{results.length} claims</span>
             {counts.supported > 0 && <span className="pill ok">{counts.supported} supported</span>}
             {counts.contradicted > 0 && <span className="pill bad">{counts.contradicted} contradicted</span>}
-            {counts.unverifiable > 0 && <span className="pill warn">{counts.unverifiable} unverifiable</span>}
+            {counts.unverifiable > 0 && <span className="pill maybe">{counts.unverifiable} unverifiable</span>}
             {counts.wordingMismatches > 0 && (
-              <span className="pill warn">
+              <span className="pill maybe">
                 {counts.wordingMismatches} wording mismatch{counts.wordingMismatches === 1 ? '' : 'es'}
               </span>
             )}
           </div>
+          <VerdictBar supported={counts.supported} contradicted={counts.contradicted} unverifiable={counts.unverifiable} />
           <ul className="claim-list">
             {results.map((r, i) => (
               <li key={i} className={`claim ${r.status}${r.wording.status === 'mismatch' ? ' misworded' : ''}`}>
@@ -136,6 +137,24 @@ export function Claims({ text, onText, results, error, available, active, onLoad
         <textarea value={text} onChange={(ev) => onText(ev.target.value)} spellCheck={false} rows={14} aria-label="Postmortem JSON" />
       </details>
     </section>
+  );
+}
+
+/** One bar split by verdict: how much of the postmortem held up, at a glance. */
+function VerdictBar({ supported, contradicted, unverifiable }: { supported: number; contradicted: number; unverifiable: number }) {
+  const total = supported + contradicted + unverifiable;
+  if (total === 0) return null;
+  const part = (n: number) => `${(n / total) * 100}%`;
+  return (
+    <div
+      className="verdict-bar"
+      role="img"
+      aria-label={`${supported} of ${total} claims supported, ${contradicted} contradicted, ${unverifiable} unverifiable`}
+    >
+      {supported > 0 && <span className="seg ok" style={{ width: part(supported) }} />}
+      {contradicted > 0 && <span className="seg bad" style={{ width: part(contradicted) }} />}
+      {unverifiable > 0 && <span className="seg maybe" style={{ width: part(unverifiable) }} />}
+    </div>
   );
 }
 

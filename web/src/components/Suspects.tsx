@@ -81,6 +81,9 @@ function Row({ rank, r, service, onToggle }: { rank: number; r: RankedChange | S
           {clock(r.at_unix_secs)} UTC · {r.seconds_before_onset} s before {service} broke · score {r.score}
         </div>
         {revert && <div className={`revert ${r.evidence.status}`}>{revert}</div>}
+        <div className="score" title={`score ${r.score} of 1000`} aria-hidden="true">
+          <i style={{ width: `${r.score / 10}%` }} />
+        </div>
       </div>
       <button className="text" onClick={() => onToggle(r.change)} aria-label={`Rule out ${r.change}`}>
         Rule out

@@ -167,8 +167,9 @@ const r8 = JSON.parse(await evaluate(`JSON.stringify({
   claims: document.querySelectorAll('.claim').length,
   assertions: document.querySelectorAll('.claim .assertion').length,
   firstType: document.querySelector('.claim .assertion-type')?.textContent ?? '',
-  template: document.querySelector('.trace-template input')?.value ?? '',
-  links: [...document.querySelectorAll('.traces a')].map((a) => a.href),
+  localhost: document.body.innerText.includes('localhost') || [...document.querySelectorAll('a[href], input')].some((e) => /^https?:/.test(e.getAttribute('href') ?? '') && (e.getAttribute('href') ?? '').includes('localhost') || (e.tagName === 'INPUT' && e.value.includes('localhost'))),
+  chain: [...document.querySelectorAll('.chain-step')].map((e) => e.className.replace('chain-step ', '')),
+  bar: document.querySelector('.verdict-bar')?.getAttribute('aria-label') ?? '',
 })`));
 console.log('r8:', JSON.stringify(r8));
 await shot('complex');
@@ -245,6 +246,7 @@ await waitFor(`[...document.querySelectorAll('button')].some((b) => b.innerText.
 const landing = JSON.parse(await evaluate(`JSON.stringify({
   hero: document.querySelector('.hero h2')?.innerText ?? '',
   steps: document.querySelectorAll('.step').length,
+  art: document.querySelectorAll('.how-art svg').length,
   tags: [...document.querySelectorAll('.sample .tag')].map((t) => t.innerText),
   skip: !!document.querySelector('a.skip'),
 })`));
@@ -306,6 +308,8 @@ const chart = JSON.parse(await evaluate(`JSON.stringify({
   onset: document.querySelector('.onset-row')?.innerText ?? '',
   badges: document.querySelectorAll('.claim .badge:not(.wording)').length,
   panels: [...document.querySelectorAll('.panel-head h2')].map((h) => h.innerText.split('\\n')[0]),
+  rootCard: document.querySelector('.chain-step.root')?.innerText ?? '',
+  recovery: document.querySelector('.chain-step.recovery')?.innerText ?? '',
 })`));
 console.log('chart:', JSON.stringify(chart));
 // 13. Reduced motion: the replay holds one frame and nothing animates.
@@ -363,12 +367,13 @@ expect(md.starts === '# Autopsy incident report\n' && md.tally, 'markdown: the d
 expect(/Copied|Download \.md/.test(md.status), 'markdown: the copy reports its outcome (copied, or a fallback message)');
 expect(copied.status.startsWith('Copied') && copied.same, 'markdown: with permission, the clipboard holds exactly the downloaded text');
 expect(r8.claims > 0 && r8.assertions === r8.claims && r8.firstType.length > 0, 'every claim carries its structured assertion (open on click when supported)');
-expect(r8.template.includes('{trace_id}') && r8.links.length > 0 && r8.links.every((h) => /^http:\/\/localhost:8080\/jaeger\/ui\/trace\/[0-9a-f]{32}$/.test(h)), 'R8: example traces link through the template');
+expect(r8.localhost === false, 'no localhost link or link template anywhere on the page');
+expect(r8.chain.slice(0, 3).join() === 'change,root,spread' && r8.bar.startsWith('6 of 6 claims supported'), 'complex case: the flow starts change, root, spread; the verdict bar says 6 of 6 supported');
 expect(real.file && real.payment && real.flag, 'real sample: opens, payment is a fault site, the flag flip is shown');
 expect(kiro[0] === '10 supported' && kiro[1] === '0 contradicted', 'kiro: its 10 claims are all supported');
 expect(memory[1] === '3 contradicted' && memory[2] === '1 unverifiable', 'from-memory draft: 3 contradicted, 1 unverifiable');
 expect(corrected[0] === '5 supported' && corrected[1] === '0 contradicted', 'corrected by kiro: 5 supported');
-expect(landing.hero.includes('Is it true') && landing.steps === 3 && landing.skip, 'landing: hero, 3 steps, skip link');
+expect(landing.hero.includes('Is it true') && landing.steps === 3 && landing.art === 3 && landing.skip, 'landing: hero, 3 illustrated steps, skip link');
 expect(landing.tags[0] === 'REAL RECORDING' && landing.tags.includes('SYNTHETIC'), 'landing: samples are tagged real or synthetic');
 expect(heroWrong[1] === '3 contradicted' && firstBadge === 'Contradicted', 'landing: one click shows 3 contradicted claims, the first one on top');
 expect(phoneLanding.w <= phoneLanding.vw && phoneCase.w <= phoneCase.vw, 'phone: no sideways scrolling on the landing page or a case file');
@@ -377,6 +382,7 @@ expect(specimen.root.includes('ROOT') && specimen.caption.includes('payment') &&
 expect(specimen.bars > 0, 'specimen: the chart shows red bars for the fault');
 expect(chart.bad > 0 && chart.label.startsWith('payment') && chart.label.includes('peak'), 'chart: payment has red bars and a text alternative with its peak');
 expect(chart.file === 'real-payment-failure.autopsy' && chart.onset.startsWith('Onset 17:10:30'), 'case header: the file name and the onset');
+expect(/payment/.test(chart.rootCard) && /chg-2/.test(chart.recovery), 'real case: the flow names payment as first failure and chg-2 as the undo');
 expect(chart.badges === 10 && ['Postmortem claims', 'Suspect changes', 'Service map'].every((t) => chart.panels.includes(t)), 'case view: ten verdicts and the main panels');
 expect(head1 !== null && head1 === reduced.head2 && reduced.animations === 0, 'reduced motion: the replay holds one frame and nothing animates');
 expect(fonts.text && fonts.mono, 'fonts: IBM Plex Sans and IBM Plex Mono are loaded');
