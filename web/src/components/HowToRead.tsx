@@ -25,7 +25,9 @@ export function HowToRead() {
         }
       }}
     >
-      <summary>How to read this page</summary>
+      <summary>
+        <span className="panel-label inline">READ ME FIRST</span> How to read this page
+      </summary>
       <ul>
         <li>
           <strong>The card above</strong> says what broke first and the most likely cause. It is a ranked

@@ -18,6 +18,7 @@ export function Suspects({ report, excluded, onToggle }: Props) {
   const sites = groupedSites(report);
   return (
     <section className="card">
+      <p className="panel-label">EXHIBIT 02 · SUSPECTS</p>
       <h2>Suspects</h2>
       {report.ranking.length === 0 && !sites && (
         <p className="muted">No change qualifies as a suspect in this bundle.</p>

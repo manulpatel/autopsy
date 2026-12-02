@@ -235,8 +235,11 @@ export function App() {
                 {report.judgement.warmup_skipped > 0 && `, after skipping ${report.judgement.warmup_skipped * 10} s of sparse start`}
               </div>
             )}
+            {report.incident_onset !== null && (
+              <div className="onset-row">ONSET (TIME OF DEATH) {clock(report.incident_onset)} UTC</div>
+            )}
             <div className="verdict-sub">
-              Case file: {fileName} ·{' '}
+              <span className="toe-tag">{fileName}</span> ·{' '}
               <button className="link" onClick={() => { setBytes(null); setBundle(null); setReport(null); setResults(null); setPmText(''); }}>
                 open another
               </button>
@@ -248,6 +251,7 @@ export function App() {
 
           <div className="grid">
             <section className="card wide">
+              <p className="panel-label">EXHIBIT 01 · SERVICE MAP</p>
               <h2>Service map</h2>
               <p className="muted">Arrows point from caller to callee. Color shows each service's error rate at the time you pick below.</p>
               <div className="scroll-x">
@@ -263,6 +267,7 @@ export function App() {
 
           {report.notes.length > 0 && (
             <section className="card">
+              <p className="panel-label">CORONER'S NOTES</p>
               <h2>Notes on this analysis</h2>
               <ul>
                 {report.notes.map((n) => (
@@ -285,6 +290,7 @@ export function App() {
           Built with Kiro: 13 specs, steering rules, hooks, a custom reviewer agent, an MCP server and property
           tests. See the <code>.kiro</code> folder in the repository.
         </p>
+        <p className="footer-mono">Examined in your browser. Nothing leaves this page.</p>
       </footer>
     </div>
   );

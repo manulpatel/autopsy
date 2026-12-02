@@ -16,6 +16,7 @@ export function Evidence({ report, service, traceTemplate, onTraceTemplate }: Pr
   if (!info) {
     return (
       <section className="card">
+        <p className="panel-label">EXHIBIT 03 · EVIDENCE</p>
         <h2>Evidence</h2>
         <p className="muted">Click a service in the graph to see its numbers.</p>
       </section>
@@ -33,6 +34,7 @@ export function Evidence({ report, service, traceTemplate, onTraceTemplate }: Pr
 
   return (
     <section className="card">
+      <p className="panel-label">EXHIBIT 03 · EVIDENCE</p>
       <h2>
         Evidence: {info.service}
         {info.is_root_candidate && <span className="pill bad">ROOT</span>}

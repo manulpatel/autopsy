@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import { assertionOf, claimsOf, tally } from '../claims';
 import type { ClaimResult, ClaimStatus } from '../types';
 
@@ -23,11 +24,25 @@ const LABEL: Record<ClaimStatus, string> = {
 /** The postmortem under examination: edit the JSON and every claim is re-checked. */
 export function Claims({ text, onText, results, error }: Props) {
   const counts = results ? tally(results) : null;
+  // Stamps land once per distinct set of verdicts; the sweep crosses the list once each
+  // time the claims are checked again (an edit), but not when the list first appears.
+  const stampKey = results ? results.map((r) => r.status).join('|') : '';
+  const [sweeps, setSweeps] = useState(0);
+  const hadResults = useRef(false);
+  useEffect(() => {
+    if (!results) {
+      hadResults.current = false;
+      return;
+    }
+    if (hadResults.current) setSweeps((n) => n + 1);
+    hadResults.current = true;
+  }, [results]);
   // The results come back in the order of the claims in the text, so the same index finds
   // the structured assertion each sentence is checked by.
   const claims = claimsOf(text);
   return (
     <section className="card claims">
+      <p className="panel-label">EXHIBIT 04 · CLAIMS</p>
       <h2>Claims under examination</h2>
       <p className="tagline">The creature writes. The coroner checks.</p>
       <p className="muted">
@@ -48,9 +63,11 @@ export function Claims({ text, onText, results, error }: Props) {
               {counts.wordingMismatches} wording mismatch{counts.wordingMismatches === 1 ? '' : 'es'}
             </span>
           </div>
-          <ul className="claim-list">
+          <div className="claim-wrap">
+          {sweeps > 0 && <span key={sweeps} className="recheck-sweep" aria-hidden="true" />}
+          <ul key={stampKey} className="claim-list stamp-in">
             {results.map((r, i) => (
-              <li key={i} className={`claim ${r.status}${r.wording.status === 'mismatch' ? ' misworded' : ''}`}>
+              <li key={i} className={`claim ${r.status}${r.wording.status === 'mismatch' ? ' misworded' : ''}`} style={{ ['--i' as string]: i }}>
                 <span className={`badge ${r.status}`} title={MEANING[r.status]}>
                   {LABEL[r.status]}
                 </span>
@@ -67,6 +84,7 @@ export function Claims({ text, onText, results, error }: Props) {
               </li>
             ))}
           </ul>
+          </div>
         </>
       )}
 

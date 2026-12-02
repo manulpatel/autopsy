@@ -56,7 +56,7 @@ Order is by value: if time runs out, tasks 1–4 alone give the new look and the
   - Procedure steps (§5.3), stitched six-parts strip (§5.4), case-file drawers (§5.5).
   - Done when: 3 `.step`, 6 `.parts li`, tags unchanged; no sideways scroll at 360 px.
 
-- [ ] 7. Case view
+- [x] 7. Case view
   - Case header with toe tag and onset row, neck bolt removed (§5.6). Exhibit labels,
     suspects, evidence, legend, notes, footer (§5.7–5.11). Claims stamps, stamp-in,
     wording seam, re-check sweep, textarea (§5.10).
