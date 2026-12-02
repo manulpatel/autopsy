@@ -129,6 +129,22 @@ the next one (`email-leak`) and 611,701 in `image-slow`, against about 4,000 in 
 normal recording. Scenarios that run after it are not clean. The runner should wait for
 the consumers to drain, or run `kafka-throttle` last.
 
+### The rerun on a quiet machine (`full-8`)
+The six invalid scenarios were rerun alone (no builds, no browsers), behind a throwaway
+`smoke` scenario. All six came out valid; only `smoke` itself was invalid, with the same
+90 s gap at its start that `no-fault` had in every earlier batch. So the first scenario
+after a batch starts has a startup gap, and a throwaway first scenario absorbs it.
+Real fault sites: 3 of 4 found (the missed one is `kafka-throttle`'s slow consumer);
+21 false sites over the 6 recordings.
+
+**The control is not clean at 400 users.** `no-fault` (nothing changed) reports four
+latency fault sites: accounting, cart, email, product-catalog. In that recording the
+traffic itself rises by about half during the 7 minutes (4,900 to 7,500 spans per 10 s
+bucket), so the first 100 s are not representative of the rest and busier services get
+slower. That is a limit of "the first 100 s are normal": a system whose load is still
+changing looks like it has latency faults. At 100 users the first clean control passed
+4 of 4. To verify: whether the rise is the demo still warming up or the load generator.
+
 ## Load and capacity
 On one laptop (Docker VM with 12 GB and 10 CPUs):
 
