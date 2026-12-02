@@ -111,6 +111,12 @@ pub struct Bundle {
     edges: Vec<EdgeEntry>,
     changes: Vec<ChangeEvent>,
     exemplars: Vec<ExemplarEntry>,
+    /// Calls as their CALLERS saw them (spec 13): caller -> callee counts from the
+    /// caller's own CLIENT spans. They keep arriving when the callee's own telemetry
+    /// stops, which is how a dropout is told apart from an outage. Empty in bundles
+    /// written before spec 13; an empty list is not written, so those stay byte-identical.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    client_calls: Vec<EdgeEntry>,
     /// Optional AI-written claims. Not evidence: only checked against it. Absent means
     /// the key is not written, so old bundles stay byte-identical.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -185,6 +191,7 @@ impl Bundle {
         check_changes(&mut changes)?;
 
         Ok(Self {
+            client_calls: Vec::new(),
             postmortem: None,
             version: BUNDLE_FORMAT_VERSION,
             window,
@@ -213,6 +220,38 @@ impl Bundle {
             serde_json::to_vec(&postmortem).map_err(|e| PostmortemError::Json(e.to_string()))?;
         self.postmortem = Some(parse_postmortem(&bytes)?);
         Ok(self)
+    }
+
+    /// The same bundle with caller-side call counts (spec 13), checked by the same
+    /// rules as `edges`: sorted, no duplicates, inside the window, consistent stats.
+    pub fn with_client_calls(mut self, mut calls: Vec<EdgeEntry>) -> Result<Self, ValidationError> {
+        check_count("client call entries", calls.len(), MAX_EDGE_ENTRIES)?;
+        calls.sort_by(|a, b| a.key().cmp(&b.key()));
+        if calls.windows(2).any(|w| w[0].key() == w[1].key()) {
+            return Err(ValidationError::Duplicate {
+                what: "client call",
+            });
+        }
+        for entry in &calls {
+            check_bucket(&self.window, entry.bucket, "client call")?;
+            check_name(&entry.edge.caller)?;
+            check_name(&entry.edge.callee)?;
+            if entry.edge.caller == entry.edge.callee {
+                return Err(ValidationError::SelfLoop);
+            }
+            if !entry.stats.is_consistent() {
+                return Err(ValidationError::InconsistentStats {
+                    what: "client call",
+                });
+            }
+        }
+        self.client_calls = calls;
+        Ok(self)
+    }
+
+    /// Caller-side call counts (spec 13). Empty for bundles without them.
+    pub fn client_calls(&self) -> &[EdgeEntry] {
+        &self.client_calls
     }
 
     /// The same bundle without a postmortem.

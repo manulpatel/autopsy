@@ -39,6 +39,9 @@ struct RawBundle {
     edges: Vec<EdgeEntry>,
     changes: Vec<ChangeEvent>,
     exemplars: Vec<ExemplarEntry>,
+    /// Optional (spec 13): bundles written before it have none.
+    #[serde(default)]
+    client_calls: Vec<EdgeEntry>,
     /// Optional: bundles written before it existed have none.
     #[serde(default)]
     postmortem: Option<serde_json::Value>,
@@ -84,7 +87,8 @@ pub fn decode_with_limit(bytes: &[u8], limit: usize) -> Result<Bundle, BundleErr
         raw.edges,
         raw.changes,
         raw.exemplars,
-    )?;
+    )?
+    .with_client_calls(raw.client_calls)?;
     // The postmortem goes through the SAME checks as a postmortem file: a bundle cannot be
     // used to smuggle in claims, sizes or tolerances the checker would refuse.
     match raw.postmortem {

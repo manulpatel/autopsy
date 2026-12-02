@@ -24,10 +24,13 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let addr = args.next().unwrap_or_else(|| "127.0.0.1:4318".to_owned());
     let secs: u64 = args.next().and_then(|s| s.parse().ok()).unwrap_or(30);
+    // Third argument `client`: print CLIENT spans and the attributes that name the
+    // service they call, instead of message spans.
+    let client = args.next().as_deref() == Some("client");
     let listener = TcpListener::bind(&addr).with_context(|| format!("bind {addr}"))?;
     listener.set_nonblocking(true)?;
     let end = Instant::now() + Duration::from_secs(secs);
-    let over = |printed: usize| Instant::now() >= end || printed >= 400;
+    let over = |printed: usize| Instant::now() >= end || printed >= 4000;
     let mut printed = 0_usize;
     while !over(printed) {
         let (stream, _) = match listener.accept() {
@@ -93,6 +96,38 @@ fn main() -> Result<()> {
                 for ss in &rs.scope_spans {
                     for span in &ss.spans {
                         let kind = SpanKind::try_from(span.kind).unwrap_or(SpanKind::Unspecified);
+                        if client {
+                            if kind != SpanKind::Client {
+                                continue;
+                            }
+                            let target: Vec<String> = span
+                                .attributes
+                                .iter()
+                                .filter(|a| {
+                                    matches!(
+                                        a.key.as_str(),
+                                        "server.address"
+                                            | "net.peer.name"
+                                            | "peer.service"
+                                            | "rpc.service"
+                                            | "http.host"
+                                            | "url.full"
+                                            | "http.url"
+                                    )
+                                })
+                                .map(|a| {
+                                    let v = match a.value.as_ref().and_then(|v| v.value.as_ref()) {
+                                        Some(Value::StringValue(s)) => s.clone(),
+                                        Some(other) => format!("{other:?}"),
+                                        None => String::new(),
+                                    };
+                                    format!("{}={v}", a.key)
+                                })
+                                .collect();
+                            println!("{service:16} CLIENT {:32} {}", span.name, target.join(" "));
+                            printed += 1;
+                            continue;
+                        }
                         if !matches!(kind, SpanKind::Producer | SpanKind::Consumer) {
                             continue;
                         }

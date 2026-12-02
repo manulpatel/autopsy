@@ -140,6 +140,8 @@ export interface BundleJson {
   window: { start: number; end: number };
   series: { service: string; bucket: number; stats: BundleStats }[];
   edges: { edge: { caller: string; callee: string }; bucket: number; stats: BundleStats }[];
+  /** Calls as their callers saw them (spec 13). Absent in older bundles. */
+  client_calls?: { edge: { caller: string; callee: string }; bucket: number; stats: BundleStats }[];
   changes: {
     id: string;
     at_unix_secs: number;

@@ -67,6 +67,9 @@ pub const SMALL_ERROR_PERSISTENCE: usize = 9;
 /// fault is found only by luck (measured on the ad recordings, spec 10). Blocks of
 /// 3 or more buckets already pool an unlucky bucket away, so they get none.
 pub const SMALL_ERROR_MISSES: usize = 1;
+/// Spec 13: a silent service whose callers still call it at least 1 / this of their
+/// normal rate, successfully, is a telemetry dropout, not an outage.
+pub const DROPOUT_KEEP_DEN: u64 = 2;
 /// Typical (median) latency counts as anomalous at this percent of normal...
 pub const LATENCY_RATIO_PCT: u128 = 150;
 /// ...and only if it also rises by this many times the service's OWN baseline
@@ -561,8 +564,28 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
     let loud: BTreeSet<&ServiceId> = anomalous.difference(&silent).copied().collect();
     let onset_of = |s: &ServiceId| detections.get(s).and_then(|d| d.onset);
     let mut candidates: Vec<&ServiceId> = Vec::new();
+    // Services whose silence was only their telemetry (spec 13): never a candidate, not
+    // even in the call-cycle fallback below.
+    let mut dropouts: BTreeSet<&ServiceId> = BTreeSet::new();
     for service in anomalous.iter().copied() {
         if silent.contains(service) {
+            // Spec 13: first ask the callers. If they kept calling it, and their calls kept
+            // succeeding, the service kept working and only its own telemetry stopped.
+            if let Some(view) = onset_of(service)
+                .and_then(|onset| callers_still_served(bundle, service, &baseline, onset, window))
+            {
+                notes.push(format!(
+                    "{} went quiet in its own spans, but its callers kept calling it: {} calls a bucket \
+                     before, {} after, {} of them failing. The service kept answering; its telemetry \
+                     stopped. Reported as a telemetry dropout, not as a fault site.",
+                    service.as_str(),
+                    view.before_per_bucket,
+                    view.after_per_bucket,
+                    crate::claims::percent(view.after_error_pm),
+                ));
+                dropouts.insert(service);
+                continue;
+            }
             match quiet_reason(service, &callers, &anomalous, &loud, &onset_of) {
                 Some(QuietReason::FailingUpstream(caller)) => notes.push(format!(
                     "{} went quiet (its requests fell under a quarter of normal) while {} upstream of it was failing: \
@@ -586,14 +609,15 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
             candidates.push(service);
         }
     }
-    if candidates.is_empty() && !anomalous.is_empty() {
+    let judged: BTreeSet<&ServiceId> = anomalous.difference(&dropouts).copied().collect();
+    if candidates.is_empty() && !judged.is_empty() {
         // Every anomalous service calls another anomalous one: a call cycle.
         // Fall back to whoever broke first.
-        let earliest = anomalous
+        let earliest = judged
             .iter()
             .filter_map(|s| detections.get(s).and_then(|d| d.onset))
             .min();
-        candidates = anomalous
+        candidates = judged
             .iter()
             .copied()
             .filter(|s| detections.get(s).and_then(|d| d.onset) == earliest)
@@ -1547,6 +1571,65 @@ fn group_series(bundle: &Bundle) -> BTreeMap<&ServiceId, Buckets<'_>> {
     grouped
 }
 
+/// What the callers of a silent service saw (spec 13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CallerView {
+    before_per_bucket: u64,
+    after_per_bucket: u64,
+    after_error_pm: u64,
+}
+
+/// Did the callers keep calling `service`, successfully, after it went quiet (spec 13)?
+///
+/// The callee's own spans are its telemetry. Its callers' CLIENT spans are a second,
+/// independent view of the same calls. If that view still shows calls at least
+/// 1 / `DROPOUT_KEEP_DEN` of their normal rate after the onset, and they fail no more
+/// than `MIN_ERROR_JUMP_PM` above normal, the service was still answering: its
+/// telemetry stopped, not the service. Needs `MIN_BASELINE_REQUESTS` caller-side calls
+/// in the normal period, so a thin view never explains anything away. Bundles without
+/// caller-side calls (before spec 13) give `None`: nothing changes for them.
+fn callers_still_served(
+    bundle: &Bundle,
+    service: &ServiceId,
+    baseline: &Baseline,
+    onset: BucketTs,
+    window: Window,
+) -> Option<CallerView> {
+    let mut before = RedStats::default();
+    let mut after = RedStats::default();
+    for entry in bundle.client_calls() {
+        if &entry.edge.callee != service {
+            continue;
+        }
+        if entry.bucket >= baseline.start && entry.bucket < baseline.end {
+            before.merge(&entry.stats);
+        } else if entry.bucket >= onset && entry.bucket < window.end {
+            after.merge(&entry.stats);
+        }
+    }
+    if before.count() < MIN_BASELINE_REQUESTS || baseline.buckets == 0 {
+        return None;
+    }
+    let before_buckets = u64::try_from(baseline.buckets).unwrap_or(u64::MAX);
+    let after_buckets =
+        u64::try_from((window.end.secs() - onset.secs()) / BUCKET_SECS).unwrap_or(0);
+    if after_buckets == 0 {
+        return None;
+    }
+    // Cross-multiplied: after / after_buckets >= before / before_buckets / DEN.
+    let kept =
+        u128::from(after.count()) * u128::from(before_buckets) * u128::from(DROPOUT_KEEP_DEN)
+            >= u128::from(before.count()) * u128::from(after_buckets);
+    let before_pm = error_pm(&before).unwrap_or(0);
+    let after_pm = error_pm(&after).unwrap_or(0);
+    let still_succeeding = after_pm < before_pm.saturating_add(MIN_ERROR_JUMP_PM);
+    (kept && still_succeeding).then(|| CallerView {
+        before_per_bucket: before.count() / before_buckets,
+        after_per_bucket: after.count() / after_buckets,
+        after_error_pm: after_pm,
+    })
+}
+
 /// Why a silent service is not a fault site of its own (spec 12).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuietReason<'a> {
@@ -2187,6 +2270,108 @@ mod tests {
             );
             assert_eq!(report.root_candidates, vec![ServiceId::new("a")]);
             assert_eq!(report.sites[0].signal, Signal::TrafficDrop);
+        }
+
+        // ----- spec 13: telemetry dropout vs outage, told apart by the callers -----
+
+        /// Caller-side calls `caller -> callee`: `cell(i)` gives (calls, failed) per bucket.
+        fn with_calls(
+            bundle: Bundle,
+            caller: &str,
+            callee: &str,
+            n: u32,
+            cell: &dyn Fn(u32) -> (u64, u64),
+        ) -> Bundle {
+            let mut calls = Vec::new();
+            for i in 0..n {
+                let (count, failed) = cell(i);
+                if count == 0 {
+                    continue;
+                }
+                let mut stats = RedStats::new();
+                for r in 0..count {
+                    stats.record(1_000, r < failed);
+                }
+                calls.push(EdgeEntry {
+                    edge: EdgeKey {
+                        caller: ServiceId::new(caller),
+                        callee: ServiceId::new(callee),
+                    },
+                    bucket: bucket_at(start(), i),
+                    stats,
+                });
+            }
+            bundle.with_client_calls(calls).expect("valid client calls")
+        }
+
+        #[test]
+        fn a_service_whose_callers_still_get_answers_is_a_telemetry_dropout() {
+            // quote's own spans stop at bucket 25; shipping keeps calling it, successfully.
+            let dying = |i: u32| if i < 25 { (20, 0, 1_000) } else { (0, 0, 0) };
+            let bundle = build(
+                40,
+                &[("quote", &dying), ("shipping", &steady(30, 1_000))],
+                &[],
+            );
+            let bundle = with_calls(bundle, "shipping", "quote", 40, &|_| (20, 0));
+            let report = analyze(&bundle, &[]);
+            assert!(report.sites.is_empty(), "sites: {:?}", report.sites);
+            assert!(report.notes.iter().any(|n| n.contains("telemetry dropout")));
+        }
+
+        #[test]
+        fn a_service_whose_callers_stopped_calling_it_is_still_silent() {
+            // The callers' view goes quiet too: nothing says the service kept working.
+            let dying = |i: u32| if i < 25 { (20, 0, 1_000) } else { (0, 0, 0) };
+            let bundle = build(
+                40,
+                &[("quote", &dying), ("shipping", &steady(30, 1_000))],
+                &[],
+            );
+            let bundle = with_calls(bundle, "shipping", "quote", 40, &|i| {
+                if i < 25 {
+                    (20, 0)
+                } else {
+                    (0, 0)
+                }
+            });
+            let report = analyze(&bundle, &[]);
+            assert_eq!(report.root_candidates, vec![ServiceId::new("quote")]);
+        }
+
+        #[test]
+        fn a_service_whose_callers_now_fail_is_down_not_a_dropout() {
+            // The callers still try, but their calls fail: the service is really down.
+            let dying = |i: u32| if i < 25 { (20, 0, 1_000) } else { (0, 0, 0) };
+            let bundle = build(
+                40,
+                &[("quote", &dying), ("shipping", &steady(30, 1_000))],
+                &[],
+            );
+            let bundle = with_calls(bundle, "shipping", "quote", 40, &|i| {
+                if i < 25 {
+                    (20, 0)
+                } else {
+                    (20, 20)
+                }
+            });
+            let report = analyze(&bundle, &[]);
+            assert!(!report.notes.iter().any(|n| n.contains("telemetry dropout")));
+            assert!(report.root_candidates.contains(&ServiceId::new("quote")));
+        }
+
+        #[test]
+        fn too_few_caller_side_calls_explain_nothing() {
+            let dying = |i: u32| if i < 25 { (20, 0, 1_000) } else { (0, 0, 0) };
+            let bundle = build(
+                40,
+                &[("quote", &dying), ("shipping", &steady(30, 1_000))],
+                &[],
+            );
+            // One call per bucket: 10 in the normal period, under MIN_BASELINE_REQUESTS.
+            let bundle = with_calls(bundle, "shipping", "quote", 40, &|_| (1, 0));
+            let report = analyze(&bundle, &[]);
+            assert_eq!(report.root_candidates, vec![ServiceId::new("quote")]);
         }
 
         #[test]

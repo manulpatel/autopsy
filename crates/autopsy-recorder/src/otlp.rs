@@ -24,6 +24,7 @@ pub const MAX_SERVICE_NAME_BYTES: usize = 128;
 /// OTLP `SpanKind` numbers we care about.
 const KIND_SERVER: i32 = 2;
 const KIND_CONSUMER: i32 = 5;
+const KIND_CLIENT: i32 = 3;
 /// OTLP `Status.code` for ERROR.
 const STATUS_ERROR: i32 = 2;
 const NANOS_PER_SEC: u64 = 1_000_000_000;
@@ -183,6 +184,11 @@ fn convert_span(
         (end - start) / NANOS_PER_MICRO
     };
     let is_error = span.status.as_ref().is_some_and(|s| s.code == STATUS_ERROR);
+    let peer = if span.kind == KIND_CLIENT {
+        client_peer(&span.attributes)
+    } else {
+        None
+    };
     Some(Observation {
         service: ServiceId::new(service),
         kind,
@@ -196,7 +202,29 @@ fn convert_span(
         latency_us,
         is_error,
         version: version.map(str::to_owned),
+        peer,
     })
+}
+
+/// Which service a CLIENT span calls, from `server.address` (spec 13).
+///
+/// The demo's services name each other by host (`http://quote:8090` gives
+/// `server.address=quote`), so the address IS the callee's service name. Addresses
+/// that are not a recorded service (an IP, a database host) are dropped at export,
+/// not here, because the callee may simply not have sent a span yet. A port suffix
+/// is cut; anything longer than a service name may be is ignored.
+fn client_peer(attributes: &[opentelemetry_proto::tonic::common::v1::KeyValue]) -> Option<String> {
+    let value = attributes
+        .iter()
+        .find(|kv| kv.key == "server.address")
+        .and_then(|kv| kv.value.as_ref())
+        .and_then(|v| v.value.as_ref())?;
+    let Value::StringValue(text) = value else {
+        return None;
+    };
+    let host = text.split(':').next().unwrap_or("");
+    (!host.is_empty() && host.len() <= autopsy_core::bundle::MAX_NAME_BYTES)
+        .then(|| host.to_owned())
 }
 
 #[cfg(test)]
@@ -338,6 +366,21 @@ mod tests {
         assert_eq!(obs[0].parent_span_id, None);
         assert_eq!(obs[1].parent_span_id, None);
         assert_eq!(counts.spans_bad_ids, 0);
+    }
+
+    #[test]
+    fn a_client_span_names_its_callee_from_server_address() {
+        let addr = |v: &str| vec![attr("server.address", Value::StringValue(v.to_owned()))];
+        assert_eq!(client_peer(&addr("quote")), Some("quote".to_owned()));
+        assert_eq!(
+            client_peer(&addr("shipping:50050")),
+            Some("shipping".to_owned())
+        );
+        assert_eq!(client_peer(&addr("")), None);
+        assert_eq!(client_peer(&addr(&"x".repeat(200))), None);
+        assert_eq!(client_peer(&[]), None);
+        let not_text = vec![attr("server.address", Value::IntValue(7))];
+        assert_eq!(client_peer(&not_text), None);
     }
 
     #[test]

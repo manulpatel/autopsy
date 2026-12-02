@@ -62,6 +62,8 @@ pub struct Observation {
     /// on the real demo: `accounting`'s "receive orders" span has `links=1` and no parent),
     /// so without this the edge checkout -> accounting would never exist.
     pub link: Option<([u8; 16], [u8; 8])>,
+    /// For a CLIENT span: the service it calls, from `server.address` (spec 13).
+    pub peer: Option<String>,
     /// Unix seconds of the span's END (decides the bucket).
     pub end_secs: i64,
     pub latency_us: u64,
@@ -109,6 +111,10 @@ pub struct Stats {
     pub spans_bad_times: u64,
     pub edges_recorded: u64,
     pub edges_cap: u64,
+    /// CLIENT spans counted as a caller-side call (spec 13).
+    pub client_calls_recorded: u64,
+    /// CLIENT spans not counted because the caller-side key cap was reached.
+    pub client_calls_cap: u64,
     /// The edge's bucket was already evicted when the parent arrived.
     pub edges_late: u64,
     pub orphans_expired: u64,
@@ -138,6 +144,8 @@ pub struct Sizes {
     pub changes: usize,
     /// (service, version) pairs remembered, over all services.
     pub versions: usize,
+    /// Caller-side call entries (spec 13), at most `retained_buckets * max_edges`.
+    pub client_call_entries: usize,
 }
 
 /// A copy of the numbers, cheap enough to publish after every batch.
@@ -199,6 +207,11 @@ pub struct Aggregator {
     // entry of a BTreeMap, so retention is "remove from the front while old".
     series: BTreeMap<(BucketTs, ServiceId), RedStats>,
     edges: BTreeMap<(BucketTs, EdgeKey), RedStats>,
+    /// Calls counted from the CALLER's CLIENT spans (spec 13), keyed like `edges`. They
+    /// keep arriving when the callee's own telemetry stops. Keys capped by `max_edges`
+    /// (see `client_keys`), buckets evicted with the rest.
+    client_calls: BTreeMap<(BucketTs, EdgeKey), RedStats>,
+    client_keys: BTreeSet<EdgeKey>,
     /// The (at most 3) smallest error trace ids per service and bucket.
     exemplars: BTreeMap<(BucketTs, ServiceId), BTreeSet<[u8; 16]>>,
     services: BTreeSet<ServiceId>,
@@ -240,6 +253,8 @@ impl Aggregator {
             limits,
             series: BTreeMap::new(),
             edges: BTreeMap::new(),
+            client_calls: BTreeMap::new(),
+            client_keys: BTreeSet::new(),
             exemplars: BTreeMap::new(),
             services: BTreeSet::new(),
             edge_keys: BTreeSet::new(),
@@ -271,6 +286,7 @@ impl Aggregator {
                 orphans: self.orphans.len(),
                 changes: self.changes.len(),
                 versions: self.versions.values().map(BTreeMap::len).sum(),
+                client_call_entries: self.client_calls.len(),
             },
         }
     }
@@ -331,11 +347,15 @@ impl Aggregator {
         // 4. Remember the span, then connect children that were waiting for it.
         self.remember(key, span.service.clone());
         self.resolve_waiting(key, &span.service);
-        // 5. Count it, but only the receiving side of a call.
+        // 5. Count it, but only the receiving side of a call. A CLIENT span that names
+        // its callee is also kept as the caller's view of the call (spec 13).
         if span.kind.counts() {
             self.count(&span, bucket, key);
         } else {
             self.stats.spans_lookup_only += 1;
+            if let Some(peer) = span.peer.as_deref() {
+                self.record_client_call(&span, peer, bucket);
+            }
         }
         self.advance(bucket);
     }
@@ -477,6 +497,29 @@ impl Aggregator {
         self.stats.edges_recorded += 1;
     }
 
+    /// The caller's view of one call (spec 13). Self-calls are not calls between services.
+    fn record_client_call(&mut self, span: &Observation, peer: &str, bucket: BucketTs) {
+        if peer == span.service.as_str() || self.is_evicted(bucket) {
+            return;
+        }
+        let edge = EdgeKey {
+            caller: span.service.clone(),
+            callee: ServiceId::new(peer),
+        };
+        if !self.client_keys.contains(&edge) {
+            if self.client_keys.len() >= self.limits.max_edges {
+                self.stats.client_calls_cap += 1;
+                return;
+            }
+            self.client_keys.insert(edge.clone());
+        }
+        self.client_calls
+            .entry((bucket, edge))
+            .or_default()
+            .record(span.latency_us, span.is_error);
+        self.stats.client_calls_recorded += 1;
+    }
+
     // ----- retention -----
 
     /// Oldest bucket start (Unix seconds) we still keep, given the newest.
@@ -515,6 +558,7 @@ impl Aggregator {
         let cutoff = self.oldest_kept_secs(bucket);
         drop_old(&mut self.series, |k| k.0.secs() < cutoff);
         drop_old(&mut self.edges, |k| k.0.secs() < cutoff);
+        drop_old(&mut self.client_calls, |k| k.0.secs() < cutoff);
         drop_old(&mut self.exemplars, |k| k.0.secs() < cutoff);
     }
 
@@ -870,7 +914,21 @@ impl Aggregator {
         let mut changes = self.changes.clone();
         changes.extend(self.deploy_changes());
         // `Bundle::new` sorts all changes by (time, id).
-        let bundle = Bundle::new(Window { start, end }, series, edges, changes, exemplars)?;
+        // Caller-side calls, only to services that sent spans of their own: a client span
+        // to a database host or an IP address is not a call to a traced service.
+        let client_calls = self
+            .client_calls
+            .iter()
+            .filter(|((bucket, _), _)| *bucket >= start && *bucket < end)
+            .filter(|((_, edge), _)| self.services.contains(&edge.callee))
+            .map(|((bucket, edge), stats)| EdgeEntry {
+                edge: edge.clone(),
+                bucket: *bucket,
+                stats: stats.clone(),
+            })
+            .collect();
+        let bundle = Bundle::new(Window { start, end }, series, edges, changes, exemplars)?
+            .with_client_calls(client_calls)?;
         Ok(bundle)
     }
 }
@@ -923,6 +981,7 @@ mod tests {
             latency_us: 1_000,
             is_error: false,
             version: None,
+            peer: None,
         }
     }
 
@@ -936,6 +995,46 @@ mod tests {
             reverts: reverts.map(ChangeId::new),
             source: None,
         }
+    }
+
+    // ----- the callers' view of calls (spec 13) -----
+
+    #[test]
+    fn client_spans_to_traced_services_are_exported_as_caller_side_calls() {
+        let mut spans = Vec::new();
+        for i in 0..3_u8 {
+            // service 0 calls service 1 (which sends its own spans) and a database host.
+            let mut to_traced = obs(0, Kind::Other, 10 + i, None, T0 + 5);
+            to_traced.peer = Some(svc(1).as_str().to_owned());
+            let mut to_db = obs(0, Kind::Other, 20 + i, None, T0 + 5);
+            to_db.peer = Some("valkey-cart".to_owned());
+            spans.push(to_traced);
+            spans.push(to_db);
+        }
+        spans.push(obs(1, Kind::Server, 30, None, T0 + 5));
+        spans.push(obs(0, Kind::Server, 31, None, T0 + 25)); // closes the bucket
+        let mut agg = Aggregator::new(Limits::default());
+        agg.ingest(NOW, spans);
+        let bundle = agg.build_bundle().expect("bundle");
+        let calls = bundle.client_calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "only the call to a traced service: {calls:?}"
+        );
+        assert_eq!(calls[0].edge.caller, svc(0));
+        assert_eq!(calls[0].edge.callee, svc(1));
+        assert_eq!(calls[0].stats.count(), 3);
+        assert_eq!(agg.stats().client_calls_recorded, 6);
+    }
+
+    #[test]
+    fn a_client_span_to_itself_is_not_a_call() {
+        let mut own = obs(0, Kind::Other, 1, None, T0 + 5);
+        own.peer = Some(svc(0).as_str().to_owned());
+        let mut agg = Aggregator::new(Limits::default());
+        agg.ingest(NOW, vec![own, obs(0, Kind::Server, 2, None, T0 + 25)]);
+        assert_eq!(agg.stats().client_calls_recorded, 0);
     }
 
     // ----- message consumers are linked, not parented (found on the real demo, 2026-11-30) -----
@@ -1777,6 +1876,7 @@ mod tests {
                 // Same ids: a retried batch. Its version must not count as a new one.
                 Observation {
                     version: Some("9.9".to_owned()),
+                    peer: None,
                     ..duplicate
                 },
                 // Over the service cap.
@@ -1948,6 +2048,7 @@ mod tests {
                     latency_us,
                     is_error,
                     version: version.map(|v| VERSIONS[v].to_owned()),
+                    peer: None,
                 });
                 parents.push(parent_index);
             }
@@ -2072,6 +2173,7 @@ mod tests {
                     latency_us: u64::MAX,
                     is_error,
                     version: None,
+                    peer: None,
                 })
                 .collect();
             let agg = run_in_chunks(spans, 9, Limits::default());

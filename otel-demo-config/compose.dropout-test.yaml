@@ -1,0 +1,6 @@
+# Telemetry dropout test (spec 13): quote keeps serving, but its spans go to an address
+# nobody listens on. Autopsy should say "telemetry dropout", not "quote is down".
+services:
+  quote:
+    environment:
+      - OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:9
