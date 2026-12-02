@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Claims } from './components/Claims';
 import { Evidence } from './components/Evidence';
+import { HowToRead } from './components/HowToRead';
+import { Landing } from './components/Landing';
 import { ExportMarkdown } from './components/ExportMarkdown';
 import { ServiceGraph } from './components/ServiceGraph';
 import { Suspects } from './components/Suspects';
@@ -170,15 +172,21 @@ export function App() {
         void loadFiles(e.dataTransfer.files);
       }}
     >
+      <a className="skip" href="#main">
+        Skip to the case file
+      </a>
       <header className="masthead">
         <div>
           <h1>
-            <span className="logo">⚰</span> AUTOPSY
+            <Logo /> AUTOPSY
           </h1>
           <p>A flight recorder for microservice incidents. AI postmortems where every claim is checked against the evidence.</p>
         </div>
-        <div className="engine">{engineReady ? `engine ready · ${engineText}` : 'starting engine…'}</div>
+        <div className="engine" role="status">
+          {engineReady ? `engine ready · ${engineText}` : 'starting engine… (reanimating WebAssembly)'}
+        </div>
       </header>
+      <main id="main">
 
       {error && (
         <div className="error" role="alert">
@@ -186,46 +194,7 @@ export function App() {
         </div>
       )}
 
-      {!bundle && (
-        <section className="card drop">
-          <h2>Open a case file</h2>
-          <p>
-            Drop a <code>.autopsy</code> bundle here (and optionally a postmortem <code>.json</code>), or
-            try a sample. Everything runs in your browser. Nothing is uploaded.
-          </p>
-          <label className="button">
-            Choose files
-            <input
-              type="file"
-              accept=".autopsy,.json"
-              multiple
-              hidden
-              onChange={(e) => e.target.files && void loadFiles(e.target.files)}
-            />
-          </label>
-          <div className="samples">
-            {samples.map((s) => (
-              <div key={s.bundle} className="sample">
-                <strong>{s.name}</strong>
-                <div className="sample-buttons">
-                  <button onClick={() => void loadSample(s)}>Open bundle only</button>
-                  {s.postmortems.map((p) => (
-                    <button key={p.file} onClick={() => void loadSample(s, p.file)}>
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-          <p className="hint">
-            The first sample is a real recording of the OpenTelemetry Demo with a payment fault switched on
-            by a feature flag (the engine's answer is shown as it is, false sites included). The others are
-            synthetic incidents with a known cause. The sample postmortems are templated, not AI-written.
-            AI-written ones come from Kiro through Autopsy's MCP server.
-          </p>
-        </section>
-      )}
+      {!bundle && <Landing samples={samples} onOpen={(e, pm) => void loadSample(e, pm)} onFiles={(f) => void loadFiles(f)} />}
 
       {bundle && report && (
         <>
@@ -250,11 +219,15 @@ export function App() {
             {bytes && <ExportMarkdown bytes={bytes} postmortemText={pmText} excluded={excluded} fileName={fileName} />}
           </section>
 
+          <HowToRead />
+
           <div className="grid">
             <section className="card wide">
               <h2>Service map</h2>
               <p className="muted">Arrows point from caller to callee. Color shows each service's error rate at the time you pick below.</p>
-              <ServiceGraph bundle={bundle} report={report} bucket={bucket} selected={selected} onSelect={setSelected} />
+              <div className="scroll-x">
+                <ServiceGraph bundle={bundle} report={report} bucket={bucket} selected={selected} onSelect={setSelected} />
+              </div>
               <Timeline bundle={bundle} report={report} service={selected} index={index} onIndex={setIndex} />
             </section>
             <Suspects report={report} excluded={excluded} onToggle={toggleExcluded} />
@@ -276,10 +249,28 @@ export function App() {
         </>
       )}
 
+      </main>
+
       <footer>
-        Autopsy · Kiroween 2026 · the analysis engine is Rust compiled to WebAssembly · the ranking is
-        deterministic, AI text is never trusted without a check.
+        <p>
+          Autopsy · Kiroween 2026 · Frankenstein · the analysis engine is Rust compiled to WebAssembly · the
+          ranking is deterministic, AI text is never trusted without a check.
+        </p>
+        <p>
+          Built with Kiro: 13 specs, steering rules, hooks, a custom reviewer agent, an MCP server and property
+          tests. See the <code>.kiro</code> folder in the repository.
+        </p>
       </footer>
     </div>
+  );
+}
+
+/** A coffin with a lightning bolt: the autopsy table and the monster's spark. Decorative. */
+function Logo() {
+  return (
+    <svg className="logo-mark" viewBox="0 0 32 32" width="34" height="34" aria-hidden="true" focusable="false">
+      <path d="M11 3h10l5 8-4 18H10L6 11z" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+      <path d="M17.5 8l-5 8h4l-2 8 6-9h-4z" fill="currentColor" />
+    </svg>
   );
 }

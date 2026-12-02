@@ -8,6 +8,12 @@ interface Props {
   error: string | null;
 }
 
+/** What each verdict means, for a reader who has not seen this page before (hover or focus). */
+const MEANING: Record<ClaimStatus, string> = {
+  supported: 'The engine checked this claim against the bundle and the bundle agrees.',
+  contradicted: 'The engine checked this claim against the bundle and the bundle disagrees. The real numbers are below.',
+  unverifiable: 'The bundle does not hold what is needed to check this claim, so it counts for nothing.',
+};
 const LABEL: Record<ClaimStatus, string> = {
   supported: 'SUPPORTED',
   contradicted: 'CONTRADICTED',
@@ -23,6 +29,7 @@ export function Claims({ text, onText, results, error }: Props) {
   return (
     <section className="card claims">
       <h2>Claims under examination</h2>
+      <p className="tagline">The creature writes. The coroner checks.</p>
       <p className="muted">
         An AI wrote this postmortem. Every claim has a sentence and a structured assertion. The Rust
         engine, running right here in your browser, checks the assertion against the bundle (the
@@ -44,7 +51,9 @@ export function Claims({ text, onText, results, error }: Props) {
           <ul className="claim-list">
             {results.map((r, i) => (
               <li key={i} className={`claim ${r.status}${r.wording.status === 'mismatch' ? ' misworded' : ''}`}>
-                <span className={`badge ${r.status}`}>{LABEL[r.status]}</span>
+                <span className={`badge ${r.status}`} title={MEANING[r.status]}>
+                  {LABEL[r.status]}
+                </span>
                 <div>
                   <div className="claim-text">{r.text}</div>
                   <Assertion claim={claims[i]} />
@@ -61,6 +70,12 @@ export function Claims({ text, onText, results, error }: Props) {
         </>
       )}
 
+      {!results && !error && text.trim() === '' && (
+        <div className="empty" role="status">
+          <strong>No postmortem is loaded for this case file.</strong> Paste one in the box below, or go back and
+          open one of the postmortems next to this case file (for example the one Kiro wrote through MCP).
+        </div>
+      )}
       <details open={!results}>
         <summary>Postmortem JSON (edit it: change a number in a sentence and watch the wording flip)</summary>
         <textarea

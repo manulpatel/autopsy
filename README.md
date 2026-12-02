@@ -5,7 +5,13 @@ A flight recorder for microservice incidents: record an incident into one small
 file, let an AI (Kiro) investigate and write the postmortem, and have a Rust
 engine, running in your browser as WebAssembly, check every claim.
 
-> Kiroween 2026 · Frankenstein category · work in progress
+> Kiroween 2026 · Frankenstein category
+
+![The landing page: an AI wrote your postmortem, is it true?](docs/img/landing.png)
+
+![Kiro's draft corrected: every claim supported](docs/img/kiro-corrected.png)
+
+Design notes and sources: [`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## What works today
 - `.autopsy` bundle: a compact, validated, versioned incident file (about 40 KB for the 8-service sample).

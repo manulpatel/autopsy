@@ -10,13 +10,24 @@
   --red: #ff7b72;
   --blue: #79c0ff;
   --stitch: #3d5a47;
+  --pumpkin: #ff9d3b;
+  --violet: #b392f0;
   color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
+html { background: var(--bg); }
 body {
   margin: 0;
-  background: var(--bg);
+  min-height: 100vh;
+  background-repeat: no-repeat;
+  background-color: var(--bg);
+  /* A faint green fog from the laboratory above and a violet glow from the side. */
+  background:
+    radial-gradient(900px 360px at 50% -120px, rgba(126, 231, 135, 0.09), transparent),
+    radial-gradient(700px 300px at 100% 0, rgba(179, 146, 240, 0.08), transparent),
+    var(--bg);
+  background-repeat: no-repeat;
   color: var(--text);
   font: 15px/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
 }
@@ -57,11 +68,11 @@ button, .button {
   background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 8px;
   padding: 7px 12px; font: inherit; cursor: pointer; display: inline-block;
 }
-button:hover, .button:hover { border-color: var(--green); }
+button:hover, .button:hover { border-color: var(--pumpkin); }
 button.ghost { background: transparent; }
 button.small { padding: 1px 8px; margin-left: 8px; font-size: 0.8rem; }
 button.link { background: none; border: none; color: var(--blue); padding: 0; text-decoration: underline; }
-:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+:focus-visible { outline: 2px solid var(--pumpkin); outline-offset: 2px; }
 
 .drop h2 { font-size: 1.3rem; }
 .samples { display: grid; gap: 12px; margin-top: 16px; }
@@ -122,7 +133,7 @@ input[type='range'] { width: 100%; margin-top: 8px; accent-color: var(--green); 
 .pill.bad { background: #321a1a; color: var(--red); }
 
 /* claims */
-.tally { display: flex; gap: 8px; margin: 10px 0; }
+.tally { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0; }
 .tally .pill { margin: 0; }
 .claim-list { list-style: none; padding: 0; margin: 0 0 12px; display: grid; gap: 8px; }
 .claim { display: flex; gap: 12px; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-2); }
@@ -145,6 +156,7 @@ textarea { width: 100%; background: #0b1016; color: var(--text); border: 1px sol
 details summary { cursor: pointer; color: var(--blue); }
 
 footer { color: var(--muted); font-size: 0.8rem; text-align: center; margin-top: 30px; }
+footer p { margin: 4px 0; }
 
 /* several fault sites */
 .site-group { margin-top: 14px; }
@@ -162,3 +174,53 @@ footer { color: var(--muted); font-size: 0.8rem; text-align: center; margin-top:
 .assertion-name { color: var(--muted); }
 .trace-template { display: block; margin-top: 8px; }
 .trace-template input { width: 100%; font-family: ui-monospace, Menlo, monospace; font-size: 0.8rem; }
+
+/* ===== Theme (Kiroween, Frankenstein): the vocabulary changes, the evidence never hides. ===== */
+.skip { position: absolute; left: -999px; top: 8px; background: var(--pumpkin); color: #1a1000; padding: 8px 12px; border-radius: 8px; z-index: 10; }
+.skip:focus { left: 12px; }
+.logo-mark { color: var(--green); vertical-align: -6px; margin-right: 6px; filter: drop-shadow(0 0 6px rgba(126, 231, 135, 0.5)); }
+.logo-mark path:last-child { fill: var(--pumpkin); }
+@media (prefers-reduced-motion: no-preference) {
+  .logo-mark { animation: spark 6s infinite; }
+  @keyframes spark { 0%, 93%, 100% { filter: drop-shadow(0 0 6px rgba(126, 231, 135, 0.5)); } 95% { filter: drop-shadow(0 0 14px rgba(255, 157, 59, 0.95)); } 97% { filter: drop-shadow(0 0 4px rgba(126, 231, 135, 0.3)); } }
+}
+.eyebrow { font: 11px ui-monospace, Menlo, monospace; letter-spacing: 0.25em; text-transform: uppercase; color: var(--violet); margin: 0 0 6px; }
+.hero { border-color: var(--stitch); background: linear-gradient(180deg, #17221c, var(--panel)); }
+.hero h2 { font-size: 1.9rem; line-height: 1.2; margin-bottom: 10px; }
+.lead { font-size: 1.08rem; max-width: 62ch; margin: 0 0 16px; }
+.cta-row { display: flex; flex-wrap: wrap; gap: 10px; margin: 6px 0 4px; }
+button.cta { background: var(--green); color: #07130b; border-color: var(--green); font-weight: 700; padding: 11px 18px; font-size: 1rem; }
+button.cta:hover:not(:disabled) { border-color: var(--pumpkin); box-shadow: 0 0 0 3px rgba(255, 157, 59, 0.35); }
+button.cta.alt { background: transparent; color: var(--violet); border-color: var(--violet); }
+button.cta:disabled { opacity: 0.55; cursor: progress; }
+.steps-row { list-style: none; padding: 0; margin: 8px 0 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; }
+.step { display: flex; gap: 10px; align-items: flex-start; }
+.step p { margin: 2px 0 0; color: var(--muted); font-size: 0.92rem; }
+.step-no { flex: none; width: 28px; height: 28px; border-radius: 50%; border: 1.5px solid var(--green); color: var(--green); display: grid; place-items: center; font: 700 13px ui-monospace, Menlo, monospace; }
+.parts { list-style: none; padding: 0; margin: 8px 0 0; display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.parts li { background: var(--panel-2); border: 1px dashed var(--stitch); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }
+.parts li strong { color: var(--pumpkin); font-family: ui-monospace, Menlo, monospace; font-size: 0.9rem; }
+.parts li span { color: var(--muted); font-size: 0.88rem; }
+.tag { font: 700 10px ui-monospace, Menlo, monospace; letter-spacing: 0.1em; border: 1px solid var(--line); color: var(--muted); border-radius: 4px; padding: 1px 6px; vertical-align: 2px; }
+.tag.real { color: var(--pumpkin); border-color: var(--pumpkin); }
+.tagline { font: italic 600 1rem Georgia, 'Times New Roman', serif; color: var(--violet); margin: 0 0 6px; }
+.howto summary { font-weight: 600; }
+.howto ul { margin: 8px 0 0; padding-left: 20px; }
+.howto li { margin: 6px 0; color: var(--muted); }
+.howto li strong { color: var(--text); }
+/* A neck bolt on the verdict card, drawn as a background so a screen reader does not read it. */
+.verdict::before { content: ''; position: absolute; top: 10px; right: 12px; width: 22px; height: 22px; opacity: 0.85;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M17.5 3l-8 14h6l-3 12 11-16h-6z' fill='%23ff9d3b'/%3E%3C/svg%3E") center / contain no-repeat; }
+/* Icons next to the verdict words, so the meaning never rests on colour alone. */
+.badge.supported::before { content: '\2714\00a0'; content: '\2714\00a0' / ''; }
+.badge.contradicted::before { content: '\2716\00a0'; content: '\2716\00a0' / ''; }
+.badge.unverifiable::before { content: '?\00a0'; content: '?\00a0' / ''; }
+.badge.wording::before { content: '\2248\00a0'; content: '\2248\00a0' / ''; }
+.pill.stitch, .badge.wording { color: #d9c2ff; }
+@media (max-width: 860px) { .steps-row, .parts { grid-template-columns: 1fr; } .hero h2 { font-size: 1.5rem; } }
+@media (max-width: 560px) { .cta-row button { width: 100%; } .page { padding: 14px 12px 50px; } .masthead h1 { font-size: 1.35rem; letter-spacing: 0.2em; } }
+.empty { border: 1px dashed var(--violet); border-radius: 10px; padding: 10px 12px; margin: 10px 0; background: rgba(179, 146, 240, 0.07); }
+/* On a phone the service map keeps a readable size and scrolls sideways inside its own box. */
+.scroll-x { overflow-x: auto; }
+@media (max-width: 560px) { .scroll-x .graph { min-width: 640px; } }
+.grid > .card { min-width: 0; }

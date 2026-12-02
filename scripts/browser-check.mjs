@@ -220,6 +220,42 @@ const memory = await tallyOf('Draft written from memory (before checking)');
 const corrected = await tallyOf('The same draft, corrected by Kiro');
 console.log('kiro:', JSON.stringify({ kiro, memory, corrected }));
 await shot('kiro-corrected');
+// 9. The landing page: the hero explains the product and opens the best example in one click.
+await send('Page.navigate', { url: BASE_URL });
+await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (landing)');
+await waitFor(`[...document.querySelectorAll('button')].some((b) => b.innerText.trim() === 'Open the real incident' && !b.disabled)`, 'hero buttons');
+const landing = JSON.parse(await evaluate(`JSON.stringify({
+  hero: document.querySelector('.hero h2')?.innerText ?? '',
+  steps: document.querySelectorAll('.step').length,
+  parts: document.querySelectorAll('.parts li').length,
+  tags: [...document.querySelectorAll('.sample .tag')].map((t) => t.innerText),
+  skip: !!document.querySelector('a.skip'),
+})`));
+console.log('landing:', JSON.stringify(landing));
+await shot('landing');
+await clickButton('Watch a wrong claim get caught');
+await waitFor(`document.querySelectorAll('.claim').length > 0`, 'hero: wrong claim');
+const heroWrong = (await state()).tally;
+const legend = await evaluate(`!!document.querySelector('.howto summary')`);
+console.log('hero click:', JSON.stringify({ heroWrong, legend }));
+// 10. A phone-sized screen: no sideways scrolling on the landing page or on a case file.
+await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+await send('Page.navigate', { url: BASE_URL });
+await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (mobile)');
+await waitFor(`[...document.querySelectorAll('button')].some((b) => b.innerText.trim() === 'Open the real incident' && !b.disabled)`, 'hero buttons (mobile)');
+// Mobile emulation widens the layout viewport to fit overflowing content, so compare with
+// the real phone width (390), not with window.innerWidth.
+const PHONE = 390;
+const overflowing = `JSON.stringify([...document.querySelectorAll('body *')].filter((e) => e.getBoundingClientRect().right > ${PHONE} + 0.5).slice(0, 6).map((e) => e.tagName.toLowerCase() + '.' + String(e.className && e.className.baseVal !== undefined ? e.className.baseVal : e.className).split(' ')[0] + ' right=' + Math.round(e.getBoundingClientRect().right)))`;
+const phoneLanding = JSON.parse(await evaluate(`JSON.stringify({ w: document.documentElement.scrollWidth, vw: ${PHONE} })`));
+await shot('mobile-landing');
+await clickButton('Open the real incident');
+await waitFor(`document.querySelectorAll('.claim').length > 0`, 'mobile case file');
+const phoneCase = JSON.parse(await evaluate(`JSON.stringify({ w: document.documentElement.scrollWidth, vw: ${PHONE} })`));
+if (phoneCase.w > PHONE) console.log('overflowing on a phone:', await evaluate(overflowing));
+await shot('mobile-case');
+console.log('phone:', JSON.stringify({ phoneLanding, phoneCase }));
+await send('Emulation.clearDeviceMetricsOverride');
 const expect = (cond, what) => {
   if (!cond) { console.error('FAILED:', what); process.exitCode = 1; }
 };
@@ -241,6 +277,10 @@ expect(real.file && real.payment && real.flag, 'real sample: opens, payment is a
 expect(kiro[0] === '10 supported' && kiro[1] === '0 contradicted', 'kiro: its 10 claims are all supported');
 expect(memory[1] === '3 contradicted' && memory[2] === '1 unverifiable', 'from-memory draft: 3 contradicted, 1 unverifiable');
 expect(corrected[0] === '5 supported' && corrected[1] === '0 contradicted', 'corrected by kiro: 5 supported');
+expect(landing.hero.includes('Is it true') && landing.steps === 3 && landing.parts === 6 && landing.skip, 'landing: hero, 3 steps, 6 parts, skip link');
+expect(landing.tags[0] === 'REAL RECORDING' && landing.tags.includes('SYNTHETIC'), 'landing: samples are tagged real or synthetic');
+expect(heroWrong[1] === '3 contradicted' && legend === true, 'landing: one click shows 3 contradicted claims and the legend');
+expect(phoneLanding.w <= phoneLanding.vw && phoneCase.w <= phoneCase.vw, 'phone: no sideways scrolling on the landing page or a case file');
 expect(problems.length === 0, 'no console errors');
 ws.close();
 chrome.kill();
