@@ -41,9 +41,11 @@ await new Promise((r) => (ws.onopen = r));
 let id = 0;
 const pending = new Map();
 const problems = [];
+const requests = [];
 ws.onmessage = (ev) => {
   const msg = JSON.parse(ev.data);
   if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+  if (msg.method === 'Network.requestWillBeSent') requests.push(msg.params.request.url);
   if (msg.method === 'Runtime.exceptionThrown') {
     problems.push(JSON.stringify(msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text));
   }
@@ -95,6 +97,7 @@ const state = async () => JSON.parse(await evaluate(`JSON.stringify({
 
 await send('Runtime.enable');
 await send('Page.enable');
+await send('Network.enable');
 await send('Page.navigate', { url: BASE_URL });
 await waitFor(`document.body.innerText.includes('engine ready')`, 'engine');
 console.log('engine:', await evaluate(`document.querySelector('.engine').innerText`));
@@ -256,6 +259,83 @@ if (phoneCase.w > PHONE) console.log('overflowing on a phone:', await evaluate(o
 await shot('mobile-case');
 console.log('phone:', JSON.stringify({ phoneLanding, phoneCase }));
 await send('Emulation.clearDeviceMetricsOverride');
+
+// ===== Spec 14 checks (the forensic look). Appended: none of the checks above changed. =====
+const viewportShot = async (name) => {
+  const r = await send('Page.captureScreenshot', { format: 'png' });
+  writeFileSync(`${OUT}/${name}.png`, Buffer.from(r.result.data, 'base64'));
+};
+// 11. The landing specimen is the real recording, drawn from the file.
+await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+await send('Page.navigate', { url: BASE_URL });
+await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (specimen)');
+await waitFor(`document.querySelectorAll('.specimen svg .node').length > 0`, 'specimen drawn');
+const specimen = JSON.parse(await evaluate(`JSON.stringify({
+  nodes: document.querySelectorAll('.specimen svg .node').length,
+  facts: parseInt(document.querySelector('.facts dt')?.innerText ?? '0', 10),
+  root: [...document.querySelectorAll('.specimen .root-tag-text')].map((t) => t.textContent),
+  caption: document.querySelector('.specimen-caption')?.innerText ?? '',
+  hidden: document.querySelector('.specimen')?.getAttribute('aria-hidden'),
+  heartbeat: document.querySelectorAll('.specimen .beat-bad').length,
+})`));
+console.log('specimen:', JSON.stringify(specimen));
+await sleep(800);
+await viewportShot('landing-viewport');
+// 12. The heartbeat in a case file: payment's bad beats and its text alternative.
+await clickButton('Open the real incident');
+await waitFor(`document.querySelectorAll('.claim').length > 0`, 'case file (vitals)');
+await evaluate(`[...document.querySelectorAll('.node')].find((g) => g.textContent.startsWith('payment')).dispatchEvent(new MouseEvent('click', { bubbles: true }))`);
+await waitFor(`document.querySelector('.vitals')?.getAttribute('aria-label')?.startsWith('payment')`, 'payment vitals');
+const vitals = JSON.parse(await evaluate(`JSON.stringify({
+  bad: document.querySelectorAll('.vitals path.beat-bad').length,
+  label: document.querySelector('.vitals')?.getAttribute('aria-label') ?? '',
+  tag: document.querySelector('.toe-tag')?.innerText ?? '',
+  onset: document.querySelector('.onset-row')?.innerText ?? '',
+  stamps: document.querySelectorAll('.claim .badge:not(.wording)').length,
+  exhibits: [...document.querySelectorAll('.panel-label')].map((p) => p.innerText.split(' ')[0] + ' ' + p.innerText.split(' ')[1]),
+})`));
+console.log('vitals:', JSON.stringify(vitals));
+// 13. Reduced motion: the replay holds one frame and nothing animates.
+await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
+await send('Page.navigate', { url: BASE_URL });
+await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (reduced motion)');
+await waitFor(`document.querySelectorAll('.specimen svg .node').length > 0`, 'specimen (reduced motion)');
+const head1 = await evaluate(`document.querySelector('.specimen .playhead')?.getAttribute('x1')`);
+await sleep(1200);
+const reduced = JSON.parse(await evaluate(`JSON.stringify({
+  head2: document.querySelector('.specimen .playhead')?.getAttribute('x1'),
+  edgeAnimations: [...document.querySelectorAll('.edge')].flatMap((e) => e.getAnimations()).length,
+  sweep: document.querySelectorAll('.sweep').length,
+  animatedDots: document.getAnimations().length,
+})`));
+console.log('reduced motion:', JSON.stringify({ head1, ...reduced }));
+await send('Emulation.setEmulatedMedia', { features: [] });
+// 14. Fonts are bundled (no request leaves the site), and the display face really loaded.
+await send('Page.navigate', { url: BASE_URL });
+await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (fonts)');
+const fonts = JSON.parse(await evaluate(`(async () => {
+  await document.fonts.ready;
+  await document.fonts.load('700 20px "Barlow Condensed"');
+  await document.fonts.load('400 14px "IBM Plex Mono"');
+  return JSON.stringify({
+    display: document.fonts.check('700 20px "Barlow Condensed"'),
+    mono: document.fonts.check('400 14px "IBM Plex Mono"'),
+  });
+})()`));
+const origin = new URL(BASE_URL).origin;
+const foreign = [...new Set(requests.filter((u) => /^https?:/.test(u) && !u.startsWith(origin)))];
+console.log('fonts:', JSON.stringify(fonts), 'foreign requests:', foreign.length ? foreign : 'none');
+// 15. A 360 px phone: no sideways scrolling on the landing page or a case file.
+await send('Emulation.setDeviceMetricsOverride', { width: 360, height: 780, deviceScaleFactor: 1, mobile: true });
+await send('Page.navigate', { url: BASE_URL });
+await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (360)');
+await waitFor(`document.querySelectorAll('.specimen svg .node').length > 0`, 'specimen (360)');
+const narrowLanding = await evaluate(`document.documentElement.scrollWidth`);
+await clickButton('Open the real incident');
+await waitFor(`document.querySelectorAll('.claim').length > 0`, 'case file (360)');
+const narrowCase = await evaluate(`document.documentElement.scrollWidth`);
+console.log('phone 360:', JSON.stringify({ narrowLanding, narrowCase }));
+await send('Emulation.clearDeviceMetricsOverride');
 const expect = (cond, what) => {
   if (!cond) { console.error('FAILED:', what); process.exitCode = 1; }
 };
@@ -281,6 +361,16 @@ expect(landing.hero.includes('Is it true') && landing.steps === 3 && landing.par
 expect(landing.tags[0] === 'REAL RECORDING' && landing.tags.includes('SYNTHETIC'), 'landing: samples are tagged real or synthetic');
 expect(heroWrong[1] === '3 contradicted' && legend === true, 'landing: one click shows 3 contradicted claims and the legend');
 expect(phoneLanding.w <= phoneLanding.vw && phoneCase.w <= phoneCase.vw, 'phone: no sideways scrolling on the landing page or a case file');
+expect(specimen.nodes > 0 && specimen.nodes === specimen.facts, 'specimen: one node per service in the file, and the facts strip counts the same services');
+expect(specimen.root.includes('ROOT') && specimen.caption.includes('payment') && specimen.hidden === 'true', 'specimen: a ROOT tag, a caption naming payment, the drawing hidden from screen readers');
+expect(specimen.heartbeat > 0, 'specimen: the heartbeat shows red beats for the fault');
+expect(vitals.bad > 0 && vitals.label.startsWith('payment') && vitals.label.includes('peak'), 'vitals: payment has red beats and a text alternative with its peak');
+expect(vitals.tag === 'real-payment-failure.autopsy' && vitals.onset.startsWith('ONSET (TIME OF DEATH)'), 'case header: toe tag with the file name and the onset row');
+expect(vitals.stamps === 10 && vitals.exhibits.some((e) => e.startsWith('EXHIBIT 04')), 'case view: ten verdict stamps and the exhibit labels');
+expect(head1 !== null && head1 === reduced.head2 && reduced.edgeAnimations === 0 && reduced.sweep === 0, 'reduced motion: the replay holds one frame, no edge moves, no sweep');
+expect(fonts.display && fonts.mono, 'fonts: Barlow Condensed and IBM Plex Mono are loaded');
+expect(foreign.length === 0, 'network: no request leaves the site (fonts are bundled)');
+expect(narrowLanding <= 360 && narrowCase <= 360, 'phone 360: no sideways scrolling on the landing page or a case file');
 expect(problems.length === 0, 'no console errors');
 ws.close();
 chrome.kill();

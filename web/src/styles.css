@@ -329,6 +329,7 @@ button.cta:disabled { opacity: 0.55; cursor: progress; }
 .hero .lead { font-size: 1.06rem; max-width: 46ch; margin-bottom: 26px; }
 .hero .eyebrow { margin-bottom: 18px; }
 .hero .hint { max-width: 60ch; }
+.hero button.cta { padding: 11px 14px; }
 .facts { display: flex; flex-wrap: wrap; gap: 12px 28px; margin: 28px 0 0; font: 12px var(--font-mono); }
 .facts dt { color: var(--bone); font-weight: 600; }
 .facts dd { margin: 0; color: var(--muted); }

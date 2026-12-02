@@ -63,7 +63,7 @@ Order is by value: if time runs out, tasks 1–4 alone give the new look and the
   - Done when: every old expectation passes; editing one number in the JSON shows the
     sweep once and the stamps do not re-animate.
 
-- [ ] 8. Checks and docs
+- [x] 8. Checks and docs
   - Add the new browser checks of design §10.2 (append only).
   - Update `docs/DESIGN.md`: new palette with the measured contrast table, fonts,
     motif table, motion table, what was rejected (3D hero, shaders, sound, component
