@@ -7,3 +7,4 @@
 cc 0b9f08d9379e57ad9fe06424e77ab455aea6e9dbfc6cdc50dd6cc81ec99faf43 # shrinks to seed = 0, services = 3, buckets = 30, requests = 20, fault_pick = 0
 cc af31ca68b771f8cfbb582a2376ac2d4823026a467e2692f75adc0ac44ff6c4cb # shrinks to seed = 10976256896644809469, services = 9, buckets = 31, requests = 76, fault_pick = 34820
 cc bb56d71a0268fcd73eb95077d573263a127ce52ecacbb2e9b8582fe3ca84238e # shrinks to totals = [0, 933, 0, 407, 0, 1, 1, 1]
+cc 2d4e26e8ffb48d27a65fafe769f69147783b15f504bbce023b77df1885d3902c # shrinks to seed = 6946464982797770439, services = 8, buckets = 43, requests = 34, fault_pick = 10073

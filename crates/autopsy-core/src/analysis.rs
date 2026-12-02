@@ -47,6 +47,26 @@ pub const PERSISTENCE: usize = 3;
 pub const MIN_ERROR_JUMP_PM: u64 = 150;
 /// ...or by this many times the normal bucket-to-bucket wobble (MAD), if larger.
 pub const MAD_FACTOR: u64 = 4;
+/// A second, smaller error rule (spec 10): a rise of at least this much (per mille:
+/// 50 = 5 points), or `MAD_FACTOR` times the wobble if larger, ALSO counts, but only
+/// when the run passes the "bigger than chance" test against the whole baseline.
+/// Real partial faults (12.8% of ad requests, 9% of cart requests) sit under the
+/// 15-point rule and are statistically certain. The floor stops a 1-point rise on
+/// a very busy service, which is "significant" but too small to be an incident.
+pub const SMALL_ERROR_FLOOR_PM: u64 = 50;
+/// ...and it must last this many buckets (90 s), not `PERSISTENCE`. A smaller rise
+/// is weaker evidence per bucket, so it needs more time. Measured (spec 10): with 7
+/// buckets and one forgiven miss, healthy synthetic traffic with error blips gave up
+/// to 2.6 times the false incidents of the 15-point rule alone; with 9, at most 1.2
+/// times, and every real partial fault of the development recordings is still found.
+pub const SMALL_ERROR_PERSISTENCE: usize = 9;
+/// Blocks inside one small-rise run that may miss the per-block bar, when the
+/// service is judged bucket by bucket, and only if bad luck explains the miss (see
+/// `small_run_onset`). A real 12.8% fault on 18 requests a bucket has about one
+/// bucket in eight with no failure at all; without this one forgiven miss such a
+/// fault is found only by luck (measured on the ad recordings, spec 10). Blocks of
+/// 3 or more buckets already pool an unlucky bucket away, so they get none.
+pub const SMALL_ERROR_MISSES: usize = 1;
 /// Typical (median) latency counts as anomalous at this percent of normal...
 pub const LATENCY_RATIO_PCT: u128 = 150;
 /// ...and only if it also rises by this many times the service's OWN baseline
@@ -76,6 +96,12 @@ pub const TAIL_MIN_BUCKETS: usize = 6;
 /// steps use (z squared of at least this), so a few failures out of a handful of
 /// requests do not count.
 pub const BLOCK_Z_SQUARED: u128 = 16;
+/// Each block of a small-rise run (spec 10) must pass a WEAK chance test: at least
+/// 2 standard errors (z squared 4), while the pooled run must pass the full one
+/// (`BLOCK_Z_SQUARED`). This is what tells two cases apart that a rate alone cannot:
+/// 1 failure in 18 after 0 in 186 (z squared about 10, a real sign) and 1 failure in
+/// 20 after 2 in 200 (about 2, ordinary background errors).
+pub const SMALL_BLOCK_Z_SQUARED: u128 = 4;
 /// Fewest baseline buckets that can be judged at all. Below this the report
 /// says so and marks nothing.
 pub const BASELINE_SHORTEST: usize = 3;
@@ -910,7 +936,16 @@ fn revert_evidence(
     }
     let index = usize::try_from((revert.at_unix_secs - window.start.secs()) / BUCKET_SECS)
         .unwrap_or(usize::MAX);
-    let Some(r) = measure_recovery(&data.full, data.onset_index, index, data.baseline) else {
+    // A rise of `SMALL_ERROR_FLOOR_PM` is a real fault since spec 10, so a revert
+    // of one is worth measuring (with `MIN_STEP_PM` a revert that took a 9% fault
+    // back to 0% was reported as "no data").
+    let Some(r) = measure_recovery(
+        &data.full,
+        data.onset_index,
+        index,
+        data.baseline,
+        SMALL_ERROR_FLOOR_PM,
+    ) else {
         return unmeasured;
     };
     let confirmed = r.recovery_pm >= RECOVERY_CONFIRMED_PM
@@ -968,13 +1003,27 @@ fn site_steps(
             ));
             return Vec::new();
         }
-        Some(j) if j < MIN_STEP_PM => {
-            // Typical for a site flagged by latency: its error rate never jumped.
-            notes.push(format!(
-                "{} shows no jump in its error rate at the onset (signal: {:?}), so no steps are listed.",
-                service.as_str(),
-                signal
-            ));
+        Some(j) if j < onset_jump_needed(signal) => {
+            match signal {
+                // Typical for a site flagged by latency: its error rate never jumped.
+                Signal::Latency | Signal::TrafficDrop => notes.push(format!(
+                    "{} shows no jump in its error rate at the onset (signal: {:?}), so no steps are listed.",
+                    service.as_str(),
+                    signal
+                )),
+                // A small error fault that was undone soon (spec 10): its errors DID
+                // rise, but the step finder pools from the onset to the end of the
+                // window and only splits at `MIN_STEP_PM`, so the healthy buckets
+                // after the fix dilute the level. Saying "no jump" would be false.
+                Signal::Errors | Signal::Both => notes.push(format!(
+                    "{}: its error rise is too small to split into steps (pooled from the onset to the end \
+                     of the window it is under {} points, and a later step must be at least {} points), \
+                     so no steps are listed.",
+                    service.as_str(),
+                    SMALL_ERROR_FLOOR_PM / 10,
+                    MIN_STEP_PM / 10
+                )),
+            }
             return Vec::new();
         }
         Some(_) => {}
@@ -1024,6 +1073,21 @@ fn site_steps(
     steps
 }
 
+/// How big the error-rate jump at a site's onset must be for its steps to be listed.
+///
+/// A site flagged by its errors has already passed the detection rules, which since
+/// spec 10 accept a rise of `SMALL_ERROR_FLOOR_PM` that beats chance. Demanding
+/// `MIN_STEP_PM` here as well would list no steps for a real 9% fault and say "no
+/// jump in its error rate" about a site whose error rate is the very signal. A site
+/// flagged only by latency keeps the larger bar: its error rate was never tested.
+/// Later steps (inside `find_steps`) keep `MIN_STEP_PM` either way.
+fn onset_jump_needed(signal: Signal) -> u64 {
+    match signal {
+        Signal::Errors | Signal::Both => SMALL_ERROR_FLOOR_PM,
+        Signal::Latency | Signal::TrafficDrop => MIN_STEP_PM,
+    }
+}
+
 /// A bucket whose total requests (all services) fell under a quarter of normal.
 /// When the whole system goes quiet (the load generator stopped, night), no single
 /// service is blamed for being silent in that bucket.
@@ -1069,6 +1133,25 @@ fn block_size_for(baseline_requests: u64, baseline_buckets: usize, need: u64) ->
 /// z squared = (e*bn - be*n)^2 * N / (n * bn * E * (N - E)), compared with 16.
 /// (The same test the steps use, so there is one significance rule to explain.)
 fn rate_beats_chance(errors: u64, requests: u64, base_errors: u64, base_requests: u64) -> bool {
+    z_squared_reaches(
+        errors,
+        requests,
+        base_errors,
+        base_requests,
+        BLOCK_Z_SQUARED,
+    )
+}
+
+/// The test behind `rate_beats_chance`, with the bar (z squared) as a parameter:
+/// does `errors` of `requests` exceed `base_errors` of `base_requests` by at least
+/// `sqrt(bar)` standard errors?
+fn z_squared_reaches(
+    errors: u64,
+    requests: u64,
+    base_errors: u64,
+    base_requests: u64,
+    bar: u128,
+) -> bool {
     let (e, n) = (u128::from(errors), u128::from(requests));
     let (be, bn) = (u128::from(base_errors), u128::from(base_requests));
     if n == 0 || bn == 0 {
@@ -1085,7 +1168,72 @@ fn rate_beats_chance(errors: u64, requests: u64, base_errors: u64, base_requests
     if den == 0 {
         return true; // every request failed on both sides of a real rise
     }
-    spread.saturating_mul(all_requests) >= BLOCK_Z_SQUARED.saturating_mul(den)
+    spread.saturating_mul(all_requests) >= bar.saturating_mul(den)
+}
+
+/// Which error paths one block passes (spec 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ErrorHit {
+    /// The rate reached normal + 15 points (or the wobble limit, if larger).
+    large: bool,
+    /// The rate reached the small path's per-block bar (normal + 2.5 points, or the
+    /// wobble limit if larger) AND passed the weak chance test. Only a candidate:
+    /// the run it belongs to is tested against the full floor and the full chance
+    /// test in `small_run_onset`.
+    small: bool,
+}
+
+/// Judge one block's error rate. `baseline` is the service's pooled normal
+/// period, `k` the block size in buckets, and the two limits are per mille.
+///
+///  - LARGE: the rate reaches `large_limit`. A single 10 s bucket needs nothing
+///    else, as before spec 10; a longer block must also beat chance (spec 09 D3.4).
+///  - SMALL: the rate reaches `small_limit` AND passes the WEAK chance test
+///    (`SMALL_BLOCK_Z_SQUARED`, 2 standard errors). Not the full test: one bucket of
+///    18 requests holds too little evidence to pass it even during a real 13% fault
+///    (1 failure in 18 after 0 in 186 has z squared of about 10, under 16). The full
+///    test runs on the pooled run instead, where the evidence adds up.
+fn error_hit(
+    block: &RedStats,
+    baseline: &RedStats,
+    k: usize,
+    large_limit: u64,
+    small_limit: u64,
+) -> ErrorHit {
+    let Some(rate) = error_pm(block) else {
+        return ErrorHit::default();
+    };
+    let large = rate >= large_limit
+        && (k == 1
+            || rate_beats_chance(
+                block.errors(),
+                block.count(),
+                baseline.errors(),
+                baseline.count(),
+            ));
+    let small = rate >= small_limit
+        && z_squared_reaches(
+            block.errors(),
+            block.count(),
+            baseline.errors(),
+            baseline.count(),
+            SMALL_BLOCK_Z_SQUARED,
+        );
+    ErrorHit { large, small }
+}
+
+/// What the small error path needs to judge a run of blocks (spec 10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SmallRule {
+    /// Blocks in a run: `SMALL_ERROR_PERSISTENCE` buckets, in blocks of `k`.
+    need: usize,
+    /// Blocks of the run that may miss the per-block bar (never the first one).
+    misses: usize,
+    /// The pooled run must reach this error rate, per mille.
+    run_limit: u64,
+    /// The service's pooled baseline `(errors, requests)` for the chance test.
+    base_errors: u64,
+    base_requests: u64,
 }
 
 /// Onset (in buckets from the first judged bucket) of the first run of enough flagged
@@ -1093,6 +1241,76 @@ fn rate_beats_chance(errors: u64, requests: u64, base_errors: u64, base_requests
 /// 3 blocks of 1, then 1 block of 3, 6 or 12.
 fn block_onset(flags: &[bool], k: usize) -> Option<usize> {
     block_onset_n(flags, k, PERSISTENCE.div_ceil(k.max(1)))
+}
+
+/// Onset (in buckets from the first judged bucket) of the small error path
+/// (spec 10). `flags` says which blocks reached the per-block bar, `counts` holds
+/// each block's `(errors, requests)`, in the same order.
+///
+/// A run is `rule.need` blocks in a row such that:
+///  1. its first block is flagged (so the onset is where the rise starts),
+///  2. at most `rule.misses` of its blocks are not flagged,
+///  3. its POOLED error rate reaches `rule.run_limit`,
+///  4. its pooled counts beat chance against the pooled baseline (`rate_beats_chance`), and
+///  5. every missed block is explained by bad luck: the run's pooled rate does NOT
+///     beat that block's rate by more than chance (`rate_beats_chance` with the
+///     block as the "baseline"). A block with no requests is forgiven too.
+///
+/// Two levels on purpose. Each block only has to clear half the floor and a weak
+/// chance test, and one may miss even that, so an unlucky 10 s bucket of a real
+/// fault does not break the run. The run as a whole must clear the full floor and
+/// the full chance test, so the fault is real-sized and the evidence is strong.
+/// Rule 2 keeps a single burst out: one bucket at 100% followed by healthy ones
+/// pools above 5%, but is one flag. Rule 5 keeps two bursts with a clearly healthy
+/// bucket between them from counting as one run.
+fn small_run_onset(
+    flags: &[bool],
+    counts: &[(u64, u64)],
+    k: usize,
+    rule: SmallRule,
+) -> Option<usize> {
+    if rule.need == 0 {
+        return None;
+    }
+    for start in 0..flags.len() {
+        let (Some(run), Some(run_counts)) = (
+            flags.get(start..start + rule.need),
+            counts.get(start..start + rule.need),
+        ) else {
+            break;
+        };
+        let first_flagged = run.first().copied().unwrap_or(false);
+        let missed = run.iter().filter(|&&hit| !hit).count();
+        if !first_flagged || missed > rule.misses {
+            continue;
+        }
+        let mut errors = 0_u64;
+        let mut requests = 0_u64;
+        for &(e, n) in run_counts {
+            errors = errors.saturating_add(e);
+            requests = requests.saturating_add(n);
+        }
+        // errors / requests >= run_limit / 1000, cross-multiplied (no division).
+        let reaches_floor = requests > 0
+            && u128::from(errors) * 1000 >= u128::from(rule.run_limit) * u128::from(requests);
+        if !reaches_floor
+            || !rate_beats_chance(errors, requests, rule.base_errors, rule.base_requests)
+        {
+            continue;
+        }
+        // A missed block is forgiven only if bad luck explains it: its rate is not
+        // clearly below the run's own rate. 0 failures in 13 requests during a 12%
+        // run is luck; 5 in 500 during a 12% run is a healthy bucket, so the "run"
+        // is really separate bursts and does not count.
+        let misses_are_luck = run
+            .iter()
+            .zip(run_counts)
+            .all(|(&hit, &(e, n))| hit || n == 0 || !rate_beats_chance(errors, requests, e, n));
+        if misses_are_luck {
+            return Some(start * k);
+        }
+    }
+    None
 }
 
 /// Like `block_onset`, with an explicit number of blocks in a row.
@@ -1169,6 +1387,13 @@ fn detect(window: Window, baseline: &Baseline, buckets: &Buckets<'_>, quiet: &[b
     let wobble_p50 = mad(&mut p50s);
     let error_limit =
         base_rate.saturating_add(MIN_ERROR_JUMP_PM.max(factor.saturating_mul(wobble)));
+    // The second path (spec 10): a smaller rise that chance cannot explain.
+    let small_run_limit =
+        base_rate.saturating_add(SMALL_ERROR_FLOOR_PM.max(factor.saturating_mul(wobble)));
+    // Each block of such a run clears HALF the floor (so an unlucky bucket of a real
+    // fault still counts), but the full wobble term: a noisy service gets no help.
+    let small_block_limit =
+        base_rate.saturating_add((SMALL_ERROR_FLOOR_PM / 2).max(factor.saturating_mul(wobble)));
 
     // The tail needs more requests per judgement than errors do (see TAIL_MIN_REQUESTS),
     // and at least three baseline blocks to measure its wobble.
@@ -1189,23 +1414,19 @@ fn detect(window: Window, baseline: &Baseline, buckets: &Buckets<'_>, quiet: &[b
     let total = usize::try_from(window.bucket_count()).unwrap_or(0);
 
     // Errors and typical latency, in blocks of `k`.
-    let mut error_flags = Vec::new();
+    let mut large_error_flags = Vec::new();
+    let mut small_error_flags = Vec::new();
+    let mut block_counts: Vec<(u64, u64)> = Vec::new();
     let mut median_flags = Vec::new();
     let mut i = first;
     while i + k <= total {
         let block = pool_block(buckets, window, i, k);
         let judged = block.count() >= MIN_BUCKET_REQUESTS;
-        let rate_hit = judged
-            && error_pm(&block).is_some_and(|rate| {
-                rate >= error_limit
-                    && (k == 1
-                        || rate_beats_chance(
-                            block.errors(),
-                            block.count(),
-                            pooled.errors(),
-                            pooled.count(),
-                        ))
-            });
+        let rate_hit = if judged {
+            error_hit(&block, &pooled, k, error_limit, small_block_limit)
+        } else {
+            ErrorHit::default()
+        };
         // Typical latency: 150% of normal AND more than `factor` times this service's
         // own wobble above it AND at least `MIN_LATENCY_RISE_US` above it.
         let median_hit = judged
@@ -1214,7 +1435,9 @@ fn detect(window: Window, baseline: &Baseline, buckets: &Buckets<'_>, quiet: &[b
                     && p50 >= base_p50.saturating_add(factor.saturating_mul(wobble_p50))
                     && p50 >= base_p50.saturating_add(MIN_LATENCY_RISE_US)
             });
-        error_flags.push(rate_hit);
+        large_error_flags.push(rate_hit.large);
+        small_error_flags.push(rate_hit.small);
+        block_counts.push((block.errors(), block.count()));
         median_flags.push(median_hit);
         i += k;
     }
@@ -1252,7 +1475,30 @@ fn detect(window: Window, baseline: &Baseline, buckets: &Buckets<'_>, quiet: &[b
         })
         .collect();
 
-    let error_onset = block_onset(&error_flags, k);
+    // A smaller rise needs a longer run (spec 10): `SMALL_ERROR_PERSISTENCE` buckets,
+    // in blocks of `k` (9 blocks of 1, 3 of 3, 2 of 6, 1 of 12).
+    let large_error_onset = block_onset(&large_error_flags, k);
+    let small_rule = SmallRule {
+        need: SMALL_ERROR_PERSISTENCE.div_ceil(k.max(1)),
+        misses: if k == 1 { SMALL_ERROR_MISSES } else { 0 },
+        run_limit: small_run_limit,
+        base_errors: pooled.errors(),
+        base_requests: pooled.count(),
+    };
+    let small_error_onset = small_run_onset(&small_error_flags, &block_counts, k, small_rule);
+    // The small path may only move the onset EARLIER than the large path when its
+    // whole run lies before the large onset. A run that overlaps a big rise borrows
+    // its evidence: two noisy healthy buckets plus seven buckets of a 44% fault pool
+    // far above 5%, and the onset would land before the fault (a synthetic test,
+    // seed 38, caught exactly that). So a big rise keeps the onset it had before.
+    let small_run_buckets = small_rule.need.saturating_mul(k);
+    let error_onset = match (large_error_onset, small_error_onset) {
+        (Some(large), Some(small)) if small.saturating_add(small_run_buckets) <= large => {
+            Some(small)
+        }
+        (Some(large), _) => Some(large),
+        (None, small) => small,
+    };
     let median_onset = block_onset(&median_flags, k);
     let tail_onset = tail_block.and_then(|size| block_onset_n(&tail_flags, size, PERSISTENCE));
     let latency_onset = [median_onset, tail_onset].into_iter().flatten().min();
@@ -1879,6 +2125,182 @@ mod tests {
                 .iter()
                 .any(|n| n.contains("rare") && n.contains("requests")));
         }
+
+        // --- spec 10: a small error rise that chance cannot explain ---
+
+        /// `requests` per bucket; from bucket `from` on, bucket `from + j` has
+        /// `errors[j]` failures (0 once the list runs out, and 0 before `from`).
+        fn partial_fault(requests: u64, from: u32, errors: &[u64]) -> impl Fn(u32) -> Cell + '_ {
+            move |i| {
+                let failed = i
+                    .checked_sub(from)
+                    .and_then(|j| usize::try_from(j).ok())
+                    .and_then(|j| errors.get(j))
+                    .copied()
+                    .unwrap_or(0);
+                (requests, failed, 1_000)
+            }
+        }
+
+        /// The onset and signal of service `a` in a bundle of `a` plus a steady `b`.
+        fn judge_a(n: u32, a: &dyn Fn(u32) -> Cell) -> (Option<BucketTs>, Option<Signal>) {
+            let report = analyze(&build(n, &[("a", a), ("b", &steady(30, 1_000))], &[]), &[]);
+            let a = report.service(&ServiceId::new("a"));
+            (a.and_then(|s| s.onset), a.and_then(|s| s.signal))
+        }
+
+        /// The ad service in the real `ad-errors-alone` recording (18 requests per
+        /// 10 s, 0 failures before the flag): 41 failures in 320 requests, 12.8%.
+        /// No three buckets in a row reach 15 points, so before spec 10 it was missed.
+        const AD_FAULT: [u64; 18] = [2, 2, 2, 3, 2, 5, 2, 2, 1, 4, 0, 3, 1, 4, 2, 3, 2, 2];
+
+        #[test]
+        fn a_small_partial_fault_on_enough_requests_is_found_at_its_start() {
+            let ad = partial_fault(18, 20, &AD_FAULT);
+            assert_eq!(
+                judge_a(50, &ad),
+                (Some(bucket_at(start(), 20)), Some(Signal::Errors))
+            );
+            // The same shape at cart's traffic: 9 failures in 100, 9%.
+            let cart = partial_fault(100, 20, &[9; 16]);
+            assert_eq!(judge_a(50, &cart).0, Some(bucket_at(start(), 20)));
+        }
+
+        #[test]
+        fn the_same_rise_on_too_few_requests_is_not_found() {
+            // 12.5% for 30 buckets, on 8 requests a bucket: 9 buckets hold 9 failures
+            // in 72 requests against 0 in 80 before, z squared about 11, under 16.
+            let thin = partial_fault(8, 20, &[1; 30]);
+            assert_eq!(judge_a(60, &thin), (None, None));
+            // The same 12.5% on 40 requests a bucket is certain, and found.
+            let busy = partial_fault(40, 20, &[5; 30]);
+            assert_eq!(judge_a(60, &busy).0, Some(bucket_at(start(), 20)));
+        }
+
+        #[test]
+        fn a_trivial_rise_on_huge_traffic_is_below_the_floor() {
+            // 0.5% to 3% on 10,000 requests a bucket: beyond any doubt statistically,
+            // but 2.5 points is not an incident. 0.5% to 6% (5.5 points) is.
+            let normal = |i: u32| (10_000, if i < 20 { 50 } else { 300 }, 1_000);
+            assert_eq!(judge_a(50, &normal), (None, None));
+            let fault = |i: u32| (10_000, if i < 20 { 50 } else { 600 }, 1_000);
+            assert_eq!(judge_a(50, &fault).0, Some(bucket_at(start(), 20)));
+        }
+
+        #[test]
+        fn one_unlucky_bucket_inside_a_real_run_does_not_break_it() {
+            // Bucket 23 has no failure at all, as bucket 35 of the real ad recording.
+            let mut errors = AD_FAULT;
+            errors[3] = 0;
+            let unlucky = partial_fault(18, 20, &errors);
+            assert_eq!(judge_a(50, &unlucky).0, Some(bucket_at(start(), 20)));
+            // Two unlucky buckets in the first 9 move the onset to the first run
+            // that has at most one, never earlier.
+            // (A copy: `unlucky` still borrows `errors`. Its type is an opaque
+            // `impl Fn`, which the compiler must assume could read the borrow when
+            // it is dropped at the end of the scope.)
+            let mut errors_two = errors;
+            errors_two[5] = 0;
+            let two = partial_fault(18, 20, &errors_two);
+            let onset = judge_a(50, &two).0.expect("still found");
+            assert!(onset > bucket_at(start(), 20));
+        }
+
+        #[test]
+        fn one_burst_and_two_bursts_with_a_healthy_bucket_between_are_not_a_small_fault() {
+            // One bucket where every request fails, then nothing: one flag, not a run.
+            let burst = partial_fault(18, 20, &[18]);
+            assert_eq!(judge_a(50, &burst), (None, None));
+            // Busy service: 8% for 4 buckets, one clearly healthy bucket (0 in 500),
+            // 8% for 4 more. The healthy bucket is not bad luck, so no 9-bucket run.
+            let bursts = partial_fault(500, 20, &[40, 40, 40, 40, 0, 40, 40, 40, 40]);
+            assert_eq!(judge_a(50, &bursts), (None, None));
+        }
+
+        #[test]
+        fn a_steady_background_error_rate_is_not_a_fault() {
+            // About 10% of requests always fail (as the load generator sees in the
+            // demo with no fault on): 1, 2, 3 or 2 of 20, before and after.
+            let pattern = [1_u64, 2, 3, 2];
+            let background = |i: u32| (20, pattern[(i % 4) as usize], 1_000);
+            assert_eq!(judge_a(60, &background), (None, None));
+            // A 7-point rise on top of it, on 100 requests a bucket, is found.
+            let rise = |i: u32| (100, if i < 20 { 10 } else { 17 }, 1_000);
+            assert_eq!(judge_a(60, &rise).0, Some(bucket_at(start(), 20)));
+        }
+
+        #[test]
+        fn small_run_rule_examples() {
+            let rule = SmallRule {
+                need: 3,
+                misses: 1,
+                run_limit: 50,
+                base_errors: 0,
+                base_requests: 200,
+            };
+            let counts = [(3, 20); 6];
+            // The first block of a run must be flagged.
+            assert_eq!(
+                small_run_onset(&[false, true, true, true], &counts, 1, rule),
+                Some(1)
+            );
+            // One miss is allowed, two are not.
+            assert_eq!(
+                small_run_onset(&[true, false, true], &counts, 1, rule),
+                Some(0)
+            );
+            assert_eq!(
+                small_run_onset(&[true, false, false], &counts, 1, rule),
+                None
+            );
+            // The onset is in buckets: block 1 of size 3 starts at bucket 3.
+            assert_eq!(
+                small_run_onset(&[false, true, true, true], &counts, 3, rule),
+                Some(3)
+            );
+            // The pooled run must reach the floor: 2 in 60 is 33 per mille, under 50.
+            assert_eq!(
+                small_run_onset(&[true, true, true], &[(1, 20), (0, 20), (1, 20)], 1, rule),
+                None
+            );
+            // Too short for a run.
+            assert_eq!(small_run_onset(&[true, true], &counts, 1, rule), None);
+        }
+
+        proptest! {
+            /// Whatever the flags and counts, an onset found by the small path is the
+            /// start of a run that satisfies every rule of `small_run_onset`.
+            #[test]
+            fn a_small_run_onset_satisfies_its_rules(
+                cells in proptest::collection::vec((any::<bool>(), 0_u64..30, 1_u64..40), 0..40),
+                base_errors in 0_u64..20,
+                base_requests in 20_u64..400,
+                need in 1_usize..10,
+                misses in 0_usize..2,
+                run_limit in 0_u64..300,
+            ) {
+                let flags: Vec<bool> = cells.iter().map(|c| c.0).collect();
+                let counts: Vec<(u64, u64)> = cells.iter().map(|c| (c.1.min(c.2), c.2)).collect();
+                let rule = SmallRule { need, misses, run_limit, base_errors, base_requests };
+                if let Some(at) = small_run_onset(&flags, &counts, 1, rule) {
+                    let run = &flags[at..at + need];
+                    let run_counts = &counts[at..at + need];
+                    prop_assert!(run[0]);
+                    prop_assert!(run.iter().filter(|&&f| !f).count() <= misses);
+                    let errors: u64 = run_counts.iter().map(|c| c.0).sum();
+                    let requests: u64 = run_counts.iter().map(|c| c.1).sum();
+                    prop_assert!(errors * 1000 >= run_limit * requests);
+                    prop_assert!(rate_beats_chance(errors, requests, base_errors, base_requests));
+                    // ...and no earlier start qualifies.
+                    for earlier in 0..at {
+                        let shorter = &flags[earlier..];
+                        let shorter_counts = &counts[earlier..];
+                        let got = small_run_onset(shorter, shorter_counts, 1, rule);
+                        prop_assert_ne!(got, Some(0));
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(feature = "synth")]
@@ -2253,6 +2675,43 @@ mod tests {
             );
         }
 
+        /// Spec 10 measurement: false incidents on healthy synthetic traffic, over
+        /// traffic levels and blip sizes. Printed, not asserted (the asserted bars
+        /// are the tests around it). Run with
+        /// `cargo test -p autopsy-core --all-features --lib false_alarm_table -- --ignored --nocapture`.
+        #[test]
+        #[ignore = "measurement, prints a table"]
+        fn false_alarm_table() {
+            // (buckets, fault_bucket): the short healthy part the other tests use
+            // (10 baseline + 30 judged buckets), and a long one (30 + 130).
+            for (buckets, fault_bucket) in [(100_u16, 40_u16), (200, 160)] {
+                for requests in [20_u32, 100, 500] {
+                    for noise in [0_u64, 60, 110, 130] {
+                        let (mut bundles, mut sites) = (0, 0);
+                        for seed in 0..1000 {
+                            let inc = incident(&SynthConfig {
+                                seed,
+                                services: 10,
+                                buckets,
+                                fault_bucket,
+                                requests_per_bucket: requests,
+                                scenario: Scenario::Single,
+                                noise_pm: noise,
+                            });
+                            let report = analyze(&healthy_part(&inc), &[]);
+                            if report.incident_onset.is_some() {
+                                bundles += 1;
+                            }
+                            sites += report.sites.len();
+                        }
+                        println!(
+                            "healthy {fault_bucket:>3} buckets, requests {requests:>4} noise {noise:>3}: \
+                             {bundles:>3}/1000 bundles, {sites:>3} sites"
+                        );
+                    }
+                }
+            }
+        }
         #[test]
         fn a_single_fault_is_one_step_explained_by_its_change() {
             for seed in 0..40 {
