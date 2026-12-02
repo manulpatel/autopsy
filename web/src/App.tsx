@@ -219,8 +219,10 @@ export function App() {
             ))}
           </div>
           <p className="hint">
-            The sample bundles are synthetic incidents with a known cause. The sample postmortems are
-            templated, not AI-written. AI-written ones come from Kiro through Autopsy's MCP server.
+            The first sample is a real recording of the OpenTelemetry Demo with a payment fault switched on
+            by a feature flag (the engine's answer is shown as it is, false sites included). The others are
+            synthetic incidents with a known cause. The sample postmortems are templated, not AI-written.
+            AI-written ones come from Kiro through Autopsy's MCP server.
           </p>
         </section>
       )}

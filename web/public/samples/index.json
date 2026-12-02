@@ -1,17 +1,6 @@
 [
-  { "name": "Shop outage (8 services)", "bundle": "shop-outage.autopsy",
-    "postmortems": [
-      { "label": "Postmortem with true claims", "file": "shop-outage.honest.json" },
-      { "label": "Postmortem with false claims", "file": "shop-outage.tampered.json" },
-      { "label": "Right checks, wrong sentences", "file": "shop-outage.wording-lie.json" } ] },
-  { "name": "Big outage (11 services)", "bundle": "big-outage.autopsy",
-    "postmortems": [
-      { "label": "Postmortem with true claims", "file": "big-outage.honest.json" },
-      { "label": "Postmortem with false claims", "file": "big-outage.tampered.json" },
-      { "label": "Right checks, wrong sentences", "file": "big-outage.wording-lie.json" } ] },
-  { "name": "Complex outage (10 services, two culprits)", "bundle": "complex-outage.autopsy",
-    "postmortems": [
-      { "label": "Postmortem with true claims", "file": "complex-outage.honest.json" },
-      { "label": "Postmortem with false claims", "file": "complex-outage.tampered.json" },
-      { "label": "Right checks, wrong sentences", "file": "complex-outage.wording-lie.json" } ] }
+  {"name": "Real recording: OpenTelemetry Demo, payment failing 50% (19 services)", "bundle": "real-payment-failure.autopsy", "postmortems": []},
+  {"name": "Shop outage (8 services)", "bundle": "shop-outage.autopsy", "postmortems": [{"label": "Postmortem with true claims", "file": "shop-outage.honest.json"}, {"label": "Postmortem with false claims", "file": "shop-outage.tampered.json"}, {"label": "Right checks, wrong sentences", "file": "shop-outage.wording-lie.json"}]},
+  {"name": "Big outage (11 services)", "bundle": "big-outage.autopsy", "postmortems": [{"label": "Postmortem with true claims", "file": "big-outage.honest.json"}, {"label": "Postmortem with false claims", "file": "big-outage.tampered.json"}, {"label": "Right checks, wrong sentences", "file": "big-outage.wording-lie.json"}]},
+  {"name": "Complex outage (10 services, two culprits)", "bundle": "complex-outage.autopsy", "postmortems": [{"label": "Postmortem with true claims", "file": "complex-outage.honest.json"}, {"label": "Postmortem with false claims", "file": "complex-outage.tampered.json"}, {"label": "Right checks, wrong sentences", "file": "complex-outage.wording-lie.json"}]}
 ]

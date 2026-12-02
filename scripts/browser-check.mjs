@@ -195,6 +195,18 @@ const copied = JSON.parse(await evaluate(`(async () => {
 })()`));
 console.log('markdown copy (granted):', JSON.stringify(copied));
 console.log('console problems:', problems.length ? problems : 'none');
+// 7. The real recording (first sample): opens, and the payment fault is shown.
+await send('Page.navigate', { url: BASE_URL });
+await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (real sample)');
+await evaluate(`[...document.querySelectorAll('button')].find((b) => b.innerText.trim() === 'Open bundle only').click()`);
+await waitFor(`document.body.innerText.includes('CAUSE OF FAILURE')`, 'real sample verdict');
+const real = JSON.parse(await evaluate(`JSON.stringify({
+  file: document.body.innerText.includes('real-payment-failure.autopsy'),
+  payment: [...document.querySelectorAll('.site-group')].some((g) => g.innerText.includes('payment')),
+  flag: document.body.innerText.includes('paymentFailure'),
+})`));
+console.log('real sample:', JSON.stringify(real));
+await shot('real-sample');
 const expect = (cond, what) => {
   if (!cond) { console.error('FAILED:', what); process.exitCode = 1; }
 };
@@ -212,6 +224,7 @@ expect(/Copied|Download \.md/.test(md.status), 'markdown: the copy reports its o
 expect(copied.status.startsWith('Copied') && copied.same, 'markdown: with permission, the clipboard holds exactly the downloaded text');
 expect(r8.claims > 0 && r8.assertions === r8.claims && r8.firstType.length > 0, 'R8: every claim shows its structured assertion');
 expect(r8.template.includes('{trace_id}') && r8.links.length > 0 && r8.links.every((h) => /^http:\/\/localhost:8080\/jaeger\/ui\/trace\/[0-9a-f]{32}$/.test(h)), 'R8: example traces link through the template');
+expect(real.file && real.payment && real.flag, 'real sample: opens, payment is a fault site, the flag flip is shown');
 expect(problems.length === 0, 'no console errors');
 ws.close();
 chrome.kill();
