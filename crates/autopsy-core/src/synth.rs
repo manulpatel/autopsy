@@ -1225,11 +1225,7 @@ mod tests {
                 count += e.stats.count();
             }
         }
-        if count == 0 {
-            0
-        } else {
-            errors * 1000 / count
-        }
+        (errors * 1000).checked_div(count).unwrap_or(0)
     }
 
     fn bucket_number(at: BucketTs) -> u16 {

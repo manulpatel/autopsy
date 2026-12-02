@@ -143,11 +143,11 @@ pub fn find_steps(buckets: &[Bucket], baseline_pm: u64) -> StepScan {
     for (k, &a) in starts.iter().enumerate() {
         let b = starts.get(k + 1).copied().unwrap_or(n);
         let (errors, requests, _) = sums.range(a, b);
-        let level = if requests == 0 {
-            0
-        } else {
-            u64::try_from(errors.saturating_mul(1000) / requests).unwrap_or(u64::MAX)
-        };
+        // `checked_div` is None only when there were no requests: level 0.
+        let level = errors
+            .saturating_mul(1000)
+            .checked_div(requests)
+            .map_or(0, |v| u64::try_from(v).unwrap_or(u64::MAX));
         steps.push(RawStep {
             index: a,
             from_pm: previous,
@@ -277,11 +277,10 @@ fn pooled_rate(buckets: &[(u64, u64)]) -> u64 {
             c.saturating_add(u128::from(*bc)),
         )
     });
-    if requests == 0 {
-        0
-    } else {
-        u64::try_from(errors.saturating_mul(1000) / requests).unwrap_or(u64::MAX)
-    }
+    errors
+        .saturating_mul(1000)
+        .checked_div(requests)
+        .map_or(0, |v| u64::try_from(v).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]
