@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "autopsy": {
+      "command": "target/release/autopsy-recorder",
+      "args": ["mcp", "--bundle", "web/public/samples/real-payment-failure.autopsy"],
+      "env": {},
+      "disabled": false,
+      "autoApprove": ["get_incident_summary", "inspect_service", "list_changes", "check_postmortem"]
+    }
+  }
+}

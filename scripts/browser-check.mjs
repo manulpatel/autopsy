@@ -207,6 +207,19 @@ const real = JSON.parse(await evaluate(`JSON.stringify({
 })`));
 console.log('real sample:', JSON.stringify(real));
 await shot('real-sample');
+// 8. Kiro's postmortems on the real recording (written through MCP).
+const tallyOf = async (label) => {
+  await send('Page.navigate', { url: BASE_URL });
+  await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (kiro)');
+  await clickButton(label);
+  await waitFor(`document.querySelectorAll('.claim').length > 0`, 'kiro claims');
+  return (await state()).tally;
+};
+const kiro = await tallyOf('Written by Kiro through MCP (10 claims)');
+const memory = await tallyOf('Draft written from memory (before checking)');
+const corrected = await tallyOf('The same draft, corrected by Kiro');
+console.log('kiro:', JSON.stringify({ kiro, memory, corrected }));
+await shot('kiro-corrected');
 const expect = (cond, what) => {
   if (!cond) { console.error('FAILED:', what); process.exitCode = 1; }
 };
@@ -225,6 +238,9 @@ expect(copied.status.startsWith('Copied') && copied.same, 'markdown: with permis
 expect(r8.claims > 0 && r8.assertions === r8.claims && r8.firstType.length > 0, 'R8: every claim shows its structured assertion');
 expect(r8.template.includes('{trace_id}') && r8.links.length > 0 && r8.links.every((h) => /^http:\/\/localhost:8080\/jaeger\/ui\/trace\/[0-9a-f]{32}$/.test(h)), 'R8: example traces link through the template');
 expect(real.file && real.payment && real.flag, 'real sample: opens, payment is a fault site, the flag flip is shown');
+expect(kiro[0] === '10 supported' && kiro[1] === '0 contradicted', 'kiro: its 10 claims are all supported');
+expect(memory[1] === '3 contradicted' && memory[2] === '1 unverifiable', 'from-memory draft: 3 contradicted, 1 unverifiable');
+expect(corrected[0] === '5 supported' && corrected[1] === '0 contradicted', 'corrected by kiro: 5 supported');
 expect(problems.length === 0, 'no console errors');
 ws.close();
 chrome.kill();

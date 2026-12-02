@@ -23,13 +23,13 @@ engine, running in your browser as WebAssembly, check every claim.
 - **Flag watcher** (`record --flags FILE`): reads a flagd-format flag file every second and records each flip as a change, with the services it affects and a link to the change it undoes.
 - **Snapshots** (`POST /snapshot`): writes a bundle without stopping the recorder, so an alert webhook can cut the evidence at the moment it fires.
 - **MCP server** (`autopsy-recorder mcp --bundle FILE`): read-only tools and a `write_postmortem` prompt, so an AI agent investigates through the engine. Tested over a real stdio pipe.
+- **Kiro writes and corrects postmortems through MCP**: `.kiro/settings/mcp.json` connects Kiro to the server; the postmortems it wrote are samples in the viewer.
 - **Postmortem inside the bundle** (`autopsy-recorder attach`): one file carries the evidence and the checked AI claims.
 - **Tested on a real system**: the OpenTelemetry Demo (about 20 services), recorded through one extra Collector exporter (`otel-demo-config/`), with 28 failure scenarios whose expected answers were written before any run (`scripts/scenarios.json`, runner `scripts/run-scenario.mjs`).
 
 **How often it is right on a real system, misses included:** [`docs/EVALUATION.md`](docs/EVALUATION.md). **How it is built and where it breaks:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Not built yet
-- The AI loop end to end with Kiro through MCP (the server is built; the recorded Kiro session is not done).
 - Rollback detection from versions (a version going back to an earlier one).
 - Deploy to GitHub Pages has not been run yet.
 
