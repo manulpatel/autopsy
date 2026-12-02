@@ -21,7 +21,7 @@
 //! Contract: the window must begin with a healthy stretch of at least
 //! `BASELINE_BUCKETS` buckets (the recorder should start before the incident).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::Serialize;
 
@@ -559,18 +559,23 @@ pub fn analyze(bundle: &Bundle, excluded: &[ChangeId]) -> Report {
         .map(|(service, _)| *service)
         .collect();
     let loud: BTreeSet<&ServiceId> = anomalous.difference(&silent).copied().collect();
+    let onset_of = |s: &ServiceId| detections.get(s).and_then(|d| d.onset);
     let mut candidates: Vec<&ServiceId> = Vec::new();
     for service in anomalous.iter().copied() {
         if silent.contains(service) {
-            let failing_caller = callers
-                .get(service)
-                .and_then(|set| set.iter().find(|caller| loud.contains(*caller)));
-            match failing_caller {
-                Some(caller) => notes.push(format!(
-                    "{} went quiet (its requests fell under a quarter of normal) while its caller {} was failing: \
+            match quiet_reason(service, &callers, &anomalous, &loud, &onset_of) {
+                Some(QuietReason::FailingUpstream(caller)) => notes.push(format!(
+                    "{} went quiet (its requests fell under a quarter of normal) while {} upstream of it was failing: \
                      reported as a consequence, not as a fault site.",
                     service.as_str(),
                     caller.as_str()
+                )),
+                Some(QuietReason::NoVisibleCaller(earlier)) => notes.push(format!(
+                    "{} went quiet, but no caller of it is visible in the traces (for example a message consumer \
+                     whose producer link was not recorded), and {} had already broken: reported as a likely \
+                     consequence, not as a fault site.",
+                    service.as_str(),
+                    earlier.as_str()
                 )),
                 None => candidates.push(service),
             }
@@ -1542,6 +1547,77 @@ fn group_series(bundle: &Bundle) -> BTreeMap<&ServiceId, Buckets<'_>> {
     grouped
 }
 
+/// Why a silent service is not a fault site of its own (spec 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuietReason<'a> {
+    /// A service upstream of it (a caller, or a caller's caller, ...) was failing.
+    FailingUpstream(&'a ServiceId),
+    /// No caller of it is visible at all, and another service had already broken.
+    NoVisibleCaller(&'a ServiceId),
+}
+
+/// Is a silent service's silence explained by something upstream (spec 12)?
+///
+/// A service goes quiet when nobody sends it work. Before spec 12 only a LOUD
+/// (failing, not just quiet) DIRECT caller explained it. Two real cases slipped through:
+///  - a chain of silence: checkout's orders stop, so checkout goes quiet, so email goes
+///    quiet; email's caller is quiet too, not loud. So we walk up through silent
+///    callers until a loud one is found (breadth first, each service visited once, so
+///    a call cycle ends).
+///  - a message consumer with no visible caller (the demo's Kafka consumers in
+///    recordings where the producer link was not seen). It goes quiet when orders
+///    stop, but the engine sees no edge to the producer. Such a service is explained
+///    when some other service broke at or before its own onset.
+///
+/// A silent service with healthy visible callers stays a fault site: its callers still
+/// send what they always sent, so the silence is its own (for example a consumer that
+/// left its group).
+fn quiet_reason<'a>(
+    service: &'a ServiceId,
+    callers: &BTreeMap<&'a ServiceId, BTreeSet<&'a ServiceId>>,
+    anomalous: &BTreeSet<&'a ServiceId>,
+    loud: &BTreeSet<&'a ServiceId>,
+    onset_of: &dyn Fn(&ServiceId) -> Option<BucketTs>,
+) -> Option<QuietReason<'a>> {
+    let direct = callers.get(service);
+    if direct.is_none_or(|set| set.is_empty()) {
+        let own = onset_of(service)?;
+        return anomalous
+            .iter()
+            .copied()
+            .filter(|other| *other != service)
+            .filter(|other| loud.contains(*other))
+            .filter_map(|other| onset_of(other).map(|onset| (onset, other)))
+            .filter(|(onset, _)| *onset <= own)
+            .min()
+            .map(|(_, other)| QuietReason::NoVisibleCaller(other));
+    }
+    let mut seen: BTreeSet<&ServiceId> = BTreeSet::new();
+    let mut queue: VecDeque<&ServiceId> = VecDeque::new();
+    seen.insert(service);
+    queue.push_back(service);
+    while let Some(current) = queue.pop_front() {
+        let Some(set) = callers.get(current) else {
+            continue;
+        };
+        for caller in set.iter().copied() {
+            if !seen.insert(caller) {
+                continue;
+            }
+            if loud.contains(caller) {
+                return Some(QuietReason::FailingUpstream(caller));
+            }
+            // Only walk up through callers that are themselves silent: a healthy
+            // caller still sends its normal work, so nothing above it explains the
+            // silence below.
+            if anomalous.contains(caller) {
+                queue.push_back(caller);
+            }
+        }
+    }
+    None
+}
+
 fn group_callers(bundle: &Bundle) -> BTreeMap<&ServiceId, BTreeSet<&ServiceId>> {
     let mut grouped: BTreeMap<&ServiceId, BTreeSet<&ServiceId>> = BTreeMap::new();
     for entry in bundle.edges() {
@@ -1621,6 +1697,121 @@ fn score_for_gap(gap_secs: i64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ----- spec 12: why a silent service is quiet -----
+    mod quiet {
+        use super::*;
+
+        fn ids(names: &[&str]) -> Vec<ServiceId> {
+            names.iter().map(|n| ServiceId::new(*n)).collect()
+        }
+
+        /// `edges` are (caller, callee) indices into `all`.
+        fn callers_of<'a>(
+            all: &'a [ServiceId],
+            edges: &[(usize, usize)],
+        ) -> BTreeMap<&'a ServiceId, BTreeSet<&'a ServiceId>> {
+            let mut map: BTreeMap<&ServiceId, BTreeSet<&ServiceId>> = BTreeMap::new();
+            for &(caller, callee) in edges {
+                map.entry(&all[callee]).or_default().insert(&all[caller]);
+            }
+            map
+        }
+
+        fn set<'a>(all: &'a [ServiceId], members: &[usize]) -> BTreeSet<&'a ServiceId> {
+            members.iter().map(|&i| &all[i]).collect()
+        }
+
+        #[test]
+        fn a_chain_of_silence_is_explained_by_the_loud_service_above_it() {
+            // frontend -> checkout -> email; checkout and email silent, frontend loud.
+            let all = ids(&["frontend", "checkout", "email"]);
+            let callers = callers_of(&all, &[(0, 1), (1, 2)]);
+            let anomalous = set(&all, &[0, 1, 2]);
+            let loud = set(&all, &[0]);
+            let onset = |_: &ServiceId| Some(BucketTs::from_unix_secs(100));
+            let got = quiet_reason(&all[2], &callers, &anomalous, &loud, &onset);
+            assert_eq!(got, Some(QuietReason::FailingUpstream(&all[0])));
+        }
+
+        #[test]
+        fn a_healthy_caller_stops_the_walk() {
+            // frontend (loud) -> cart (healthy) -> email (silent): cart still sends its
+            // normal work, so the silence is email's own.
+            let all = ids(&["frontend", "cart", "email"]);
+            let callers = callers_of(&all, &[(0, 1), (1, 2)]);
+            let anomalous = set(&all, &[0, 2]);
+            let loud = set(&all, &[0]);
+            let onset = |_: &ServiceId| Some(BucketTs::from_unix_secs(100));
+            assert_eq!(
+                quiet_reason(&all[2], &callers, &anomalous, &loud, &onset),
+                None
+            );
+        }
+
+        #[test]
+        fn a_consumer_with_no_visible_caller_is_explained_by_an_earlier_break() {
+            let all = ids(&["payment", "accounting"]);
+            let callers = callers_of(&all, &[]);
+            let anomalous = set(&all, &[0, 1]);
+            let loud = set(&all, &[0]);
+            let onset = |s: &ServiceId| {
+                Some(BucketTs::from_unix_secs(if s.as_str() == "payment" {
+                    100
+                } else {
+                    130
+                }))
+            };
+            let got = quiet_reason(&all[1], &callers, &anomalous, &loud, &onset);
+            assert_eq!(got, Some(QuietReason::NoVisibleCaller(&all[0])));
+        }
+
+        #[test]
+        fn a_consumer_that_goes_quiet_first_stays_a_fault_site() {
+            // The consumer dies before anything else breaks: its silence is the cause.
+            let all = ids(&["payment", "accounting"]);
+            let callers = callers_of(&all, &[]);
+            let anomalous = set(&all, &[0, 1]);
+            let loud = set(&all, &[0]);
+            let onset = |s: &ServiceId| {
+                Some(BucketTs::from_unix_secs(if s.as_str() == "payment" {
+                    200
+                } else {
+                    100
+                }))
+            };
+            assert_eq!(
+                quiet_reason(&all[1], &callers, &anomalous, &loud, &onset),
+                None
+            );
+        }
+
+        #[test]
+        fn a_lone_silent_service_stays_a_fault_site() {
+            let all = ids(&["fraud-detection"]);
+            let callers = callers_of(&all, &[]);
+            let anomalous = set(&all, &[0]);
+            let loud = set(&all, &[]);
+            let onset = |_: &ServiceId| Some(BucketTs::from_unix_secs(100));
+            assert_eq!(
+                quiet_reason(&all[0], &callers, &anomalous, &loud, &onset),
+                None
+            );
+        }
+
+        #[test]
+        fn a_cycle_of_silent_services_ends() {
+            let all = ids(&["a", "b"]);
+            let callers = callers_of(&all, &[(0, 1), (1, 0)]);
+            let anomalous = set(&all, &[0, 1]);
+            let loud = set(&all, &[]);
+            let onset = |_: &ServiceId| Some(BucketTs::from_unix_secs(100));
+            assert_eq!(
+                quiet_reason(&all[1], &callers, &anomalous, &loud, &onset),
+                None
+            );
+        }
+    }
 
     #[test]
     fn median_and_mad_behave() {
