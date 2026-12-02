@@ -293,7 +293,15 @@ async function runOne(name, scn) {
   prog.index = prog.names.indexOf(name);
   prog.scenarioStart = Date.now();
   // 1. Preconditions.
-  const shop = await fetch(SHOP, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+  // On 2026-12-02 the shop went away for a while and every later scenario failed within
+  // seconds. Wait up to 10 minutes for it to come back before giving up on this scenario.
+  let shop = null;
+  for (let attempt = 0; attempt < 60; attempt++) {
+    shop = await fetch(SHOP, { signal: AbortSignal.timeout(8000) }).catch(() => null);
+    if (shop && shop.ok) break;
+    if (attempt === 0) log('WARNING the shop does not answer; waiting up to 10 minutes for it');
+    await sleep(10000);
+  }
   if (!shop || !shop.ok) throw new Error(`the shop does not answer at ${SHOP}`);
   if (!(await portIsFree())) throw new Error('something already listens on 127.0.0.1:4318 (stop that recorder first)');
   await ensureLoad();

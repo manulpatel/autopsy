@@ -18,7 +18,7 @@ OUT="/tmp/autopsy/flood"; mkdir -p "$OUT"
 IMAGE="ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:latest"
 if pgrep -f "run-scenario.mjs run" >/dev/null; then echo "a batch is running: stop it first"; exit 1; fi
 if lsof -iTCP:4319 -sTCP:LISTEN >/dev/null 2>&1; then echo "port 4319 is in use"; exit 1; fi
-docker pull -q "$IMAGE" >/dev/null || { echo "could not pull $IMAGE (internet needed once)"; exit 1; }
+docker image inspect "$IMAGE" >/dev/null 2>&1 || docker pull -q "$IMAGE" >/dev/null || { echo "no local $IMAGE and could not pull it (internet needed once)"; exit 1; }
 for L in "${LEVELS[@]}"; do
   W=${L%%:*}; RATE=${L##*:}
   echo "=== $W workers at $RATE traces/s each (0 = unthrottled), $SECS s"
