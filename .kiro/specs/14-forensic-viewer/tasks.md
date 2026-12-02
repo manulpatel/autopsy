@@ -36,7 +36,7 @@ Order is by value: if time runs out, tasks 1–4 alone give the new look and the
   - Done when: tests pass; the case view shows a teal heartbeat turning ragged red at
     the onset for `payment` on the real sample.
 
-- [ ] 4. Service map
+- [x] 4. Service map
   - Flow edges, bad edges, two arrow markers, root glow, change sutures, node styles,
     ROOT text font, `variant` prop (§7.3).
   - Done when: on the real sample at the opening bucket, `checkout` and `payment` are
