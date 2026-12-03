@@ -139,7 +139,7 @@ await shot('one-broken');
 
 // 4. A tampered postmortem: false checks are contradicted, sentences still agree with them.
 await evaluate(`document.querySelector('button.back')?.click()`);
-await waitFor(`!!document.querySelector('.sample-list')`, 'back on the landing page');
+await waitFor(`!!document.querySelector('.case-grid')`, 'back on the landing page');
 await openCase('Shop outage', 'False claims');
 await waitFor(`document.querySelectorAll('.claim').length > 0`, 'claims');
 const tampered = await state();
@@ -221,7 +221,7 @@ await openCase('OpenTelemetry Demo', 'None');
 await waitFor(`!!document.querySelector('.verdict-text')`, 'real sample verdict');
 const real = JSON.parse(await evaluate(`JSON.stringify({
   file: document.body.innerText.includes('real-payment-failure.autopsy'),
-  payment: document.body.innerText.includes('payment broke at'),
+  payment: document.body.textContent.includes('payment broke at'),
   flag: document.body.innerText.includes('paymentFailure'),
 })`));
 console.log('real sample:', JSON.stringify(real));
@@ -244,10 +244,10 @@ await send('Page.navigate', { url: BASE_URL });
 await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (landing)');
 await waitFor(`[...document.querySelectorAll('button')].some((b) => b.innerText.trim() === 'Open the real incident' && !b.disabled)`, 'hero buttons');
 const landing = JSON.parse(await evaluate(`JSON.stringify({
-  hero: document.querySelector('.hero h2')?.innerText ?? '',
+  hero: document.querySelector('.hero h2')?.textContent ?? '',
   steps: document.querySelectorAll('.step').length,
   art: document.querySelectorAll('.how-art svg').length,
-  tags: [...document.querySelectorAll('.sample .tag')].map((t) => t.innerText),
+  tags: [...document.querySelectorAll('.case-card .tag')].map((t) => t.innerText),
   skip: !!document.querySelector('a.skip'),
 })`));
 console.log('landing:', JSON.stringify(landing));
@@ -285,13 +285,15 @@ const viewportShot = async (name) => {
 await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 await send('Page.navigate', { url: BASE_URL });
 await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (specimen)');
-await waitFor(`document.querySelectorAll('.specimen svg .node').length > 0`, 'specimen drawn');
+// The hero is now the spectrogram of the real recording (spec: Kiroween redesign).
+await waitFor(`document.querySelectorAll('.hero-scope .spec-row').length > 0`, 'specimen drawn');
 const specimen = JSON.parse(await evaluate(`JSON.stringify({
-  nodes: document.querySelectorAll('.specimen svg .node').length,
-  root: [...document.querySelectorAll('.specimen .root-tag-text')].map((t) => t.textContent),
+  rows: document.querySelectorAll('.hero-scope .spec-row').length,
+  root: [...document.querySelectorAll('.hero-scope .spec-row.root .spec-name')].map((t) => t.textContent),
   caption: document.querySelector('.specimen-caption')?.innerText ?? '',
-  hidden: document.querySelector('.specimen')?.getAttribute('aria-hidden'),
-  bars: document.querySelectorAll('.specimen rect.bar.bad').length,
+  label: document.querySelector('.hero-scope svg')?.getAttribute('aria-label'),
+  red: document.querySelectorAll('.hero-scope rect.lv-4, .hero-scope rect.lv-5').length,
+  covers: document.querySelectorAll('.case-cover svg').length,
 })`));
 console.log('specimen:', JSON.stringify(specimen));
 await sleep(800);
@@ -316,11 +318,11 @@ console.log('chart:', JSON.stringify(chart));
 await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
 await send('Page.navigate', { url: BASE_URL });
 await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (reduced motion)');
-await waitFor(`document.querySelectorAll('.specimen svg .node').length > 0`, 'specimen (reduced motion)');
-const head1 = await evaluate(`document.querySelector('.specimen .playhead')?.getAttribute('x1')`);
+await waitFor(`document.querySelectorAll('.hero-scope .spec-row').length > 0`, 'specimen (reduced motion)');
+const head1 = await evaluate(`document.querySelector('.hero-scope .spec-scan rect')?.getAttribute('x')`);
 await sleep(1200);
 const reduced = JSON.parse(await evaluate(`JSON.stringify({
-  head2: document.querySelector('.specimen .playhead')?.getAttribute('x1'),
+  head2: document.querySelector('.hero-scope .spec-scan rect')?.getAttribute('x'),
   animations: document.getAnimations().length,
 })`));
 console.log('reduced motion:', JSON.stringify({ head1, ...reduced }));
@@ -344,7 +346,7 @@ console.log('fonts:', JSON.stringify(fonts), 'foreign requests:', foreign.length
 await send('Emulation.setDeviceMetricsOverride', { width: 360, height: 780, deviceScaleFactor: 1, mobile: true });
 await send('Page.navigate', { url: BASE_URL });
 await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (360)');
-await waitFor(`document.querySelectorAll('.specimen svg .node').length > 0`, 'specimen (360)');
+await waitFor(`document.querySelectorAll('.hero-scope .spec-row').length > 0`, 'specimen (360)');
 const narrowLanding = await evaluate(`document.documentElement.scrollWidth`);
 await clickButton('Open the real incident');
 await waitFor(`document.querySelectorAll('.claim').length > 0`, 'case (360)');
@@ -374,12 +376,13 @@ expect(kiro[0] === '10 supported' && kiro[1] === '0 contradicted', 'kiro: its 10
 expect(memory[1] === '3 contradicted' && memory[2] === '1 unverifiable', 'from-memory draft: 3 contradicted, 1 unverifiable');
 expect(corrected[0] === '5 supported' && corrected[1] === '0 contradicted', 'corrected by kiro: 5 supported');
 expect(landing.hero.includes('Is it true') && landing.steps === 3 && landing.art === 3 && landing.skip, 'landing: hero, 3 illustrated steps, skip link');
-expect(landing.tags[0] === 'REAL RECORDING' && landing.tags.includes('SYNTHETIC'), 'landing: samples are tagged real or synthetic');
+expect(landing.tags[0] === 'Real recording' && landing.tags.includes('Synthetic'), 'landing: samples are tagged real or synthetic');
 expect(heroWrong[1] === '3 contradicted' && firstBadge === 'Contradicted', 'landing: one click shows 3 contradicted claims, the first one on top');
 expect(phoneLanding.w <= phoneLanding.vw && phoneCase.w <= phoneCase.vw, 'phone: no sideways scrolling on the landing page or a case file');
-expect(specimen.nodes === 17, 'specimen: one node per service in the real recording (17)');
-expect(specimen.root.includes('ROOT') && specimen.caption.includes('payment') && specimen.hidden === 'true', 'specimen: a ROOT tag, a caption naming payment, the drawing hidden from screen readers');
-expect(specimen.bars > 0, 'specimen: the chart shows red bars for the fault');
+expect(specimen.rows === 12, 'specimen: the hero spectrogram shows 12 of the 17 services, payment first');
+expect(specimen.root.includes('payment') && specimen.caption.includes('payment') && !!specimen.label, 'specimen: payment marked as root, a caption naming payment, a text alternative');
+expect(specimen.red > 0, 'specimen: the spectrogram shows red cells for the fault');
+expect(specimen.covers === 4, 'covers: every shipped case has its own computed cover');
 expect(chart.bad > 0 && chart.label.startsWith('payment') && chart.label.includes('peak'), 'chart: payment has red bars and a text alternative with its peak');
 expect(chart.file === 'real-payment-failure.autopsy' && chart.onset.startsWith('Onset 17:10:30'), 'case header: the file name and the onset');
 expect(/payment/.test(chart.rootCard) && /chg-2/.test(chart.recovery), 'real case: the flow names payment as first failure and chg-2 as the undo');

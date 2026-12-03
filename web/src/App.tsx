@@ -5,6 +5,9 @@ import { FailureChain } from './components/FailureChain';
 import { ExportMarkdown } from './components/ExportMarkdown';
 import { Landing } from './components/Landing';
 import { ServiceGraph } from './components/ServiceGraph';
+import { Spectrum } from './components/Spectrum';
+import { Logo, Scalpel, TraceLoader, useSeen } from './components/art';
+import { CaseNav, ClaimScore } from './components/CaseNav';
 import { Suspects } from './components/Suspects';
 import { Timeline } from './components/Timeline';
 import { analyze, checkClaims, inspect, loadEngine, version } from './engine';
@@ -47,6 +50,8 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const [specimen, setSpecimen] = useState<SpecimenData>('loading');
+  /** Every shipped case, analysed once for its cover on the landing page. */
+  const [covers, setCovers] = useState<Record<string, { bundle: BundleJson; report: Report }>>({});
 
   // Start the Rust engine (WebAssembly) and fetch the sample list.
   useEffect(() => {
@@ -81,6 +86,26 @@ export function App() {
       live = false;
     };
   }, [engineReady]);
+
+  // Covers for the case list: each shipped recording analysed by the same engine. A failure
+  // only leaves that cover empty.
+  useEffect(() => {
+    if (!engineReady || samples.length === 0) return;
+    let live = true;
+    for (const s of samples) {
+      fetch(`${SAMPLES}${s.bundle}`)
+        .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
+        .then((buf) => {
+          const b = new Uint8Array(buf);
+          const c = { bundle: inspect(b), report: analyze(b, []) };
+          if (live) setCovers((cur) => ({ ...cur, [s.bundle]: c }));
+        })
+        .catch(() => {});
+    }
+    return () => {
+      live = false;
+    };
+  }, [engineReady, samples]);
 
   // A new bundle: read it, analyze it, jump to the incident, chart the culprit.
   useEffect(() => {
@@ -223,6 +248,7 @@ export function App() {
         void loadFiles(e.dataTransfer.files);
       }}
     >
+      {open && <div className="scene scene-case" aria-hidden="true" />}
       <a className="skip" href="#main">
         Skip to content
       </a>
@@ -242,10 +268,10 @@ export function App() {
         <div className="topbar-right">
           {/* Shown while the engine starts; once ready it stays for tools and screen readers only. */}
           <span className={`engine${engineReady ? ' ready' : ''}`} role="status" title={engineText}>
-            {engineReady ? 'engine ready' : 'Starting the engine…'}
+            {engineReady ? 'engine ready' : <><TraceLoader label="Starting the engine" width={56} /> Starting the engine…</>}
           </span>
-          <a href={SOURCE_URL} target="_blank" rel="noopener noreferrer">
-            Source
+          <a className="dissect" href={SOURCE_URL} target="_blank" rel="noopener noreferrer">
+            <Scalpel /> <span className="dissect-text">Dissect the code</span>
           </a>
         </div>
       </header>
@@ -258,12 +284,13 @@ export function App() {
         )}
 
         {!open && (
-          <Landing samples={samples} specimen={specimen} onOpen={(e, pm) => void loadSample(e, pm)} onFiles={(f) => void loadFiles(f)} />
+          <Landing samples={samples} specimen={specimen} covers={covers} onOpen={(e, pm) => void loadSample(e, pm)} onFiles={(f) => void loadFiles(f)} />
         )}
 
         {open && (
           <>
-            <section className="case-head verdict">
+            <CaseNav right={bytes ? <ExportMarkdown bytes={bytes} postmortemText={pmText} excluded={excluded} fileName={fileName} /> : null} />
+            <section className="case-head verdict" id="what-broke">
               <div className="case-head-main">
                 <button className="text back" onClick={close}>
                   ← All cases
@@ -289,12 +316,30 @@ export function App() {
                   )}
                 </p>
               </div>
-              {bytes && <ExportMarkdown bytes={bytes} postmortemText={pmText} excluded={excluded} fileName={fileName} />}
+              <ClaimScore results={results} hasText={pmText.trim() !== ''} />
             </section>
 
             <FailureChain bundle={bundle} report={report} onSelect={setSelected} />
 
-            <div className="case-row">
+            <section className="panel spectrum-panel" aria-labelledby="spectrum-title">
+              <header className="panel-head">
+                <h2 id="spectrum-title">Every service, every 10 seconds</h2>
+                <p className="panel-sub">Brighter is more errors, red is failing. Click a cell to jump the map and numbers to that service and time.</p>
+              </header>
+              <div className="scroll-x">
+                <Spectrum
+                  bundle={bundle}
+                  report={report}
+                  playhead={index}
+                  onPick={(service, i) => {
+                    setSelected(service);
+                    setIndex(i);
+                  }}
+                />
+              </div>
+            </section>
+
+            <div className="case-row" id="claims">
               <Claims
                 text={pmText}
                 onText={editPm}
@@ -310,7 +355,7 @@ export function App() {
                   <section className="panel" aria-labelledby="notes-title">
                     <header className="panel-head">
                       <h2 id="notes-title">Notes</h2>
-                      <p className="panel-sub">What the engine could not judge.</p>
+                      <p className="panel-sub">What the engine could not judge</p>
                     </header>
                     <ul className="notes">
                       {report.notes.map((n) => (
@@ -322,7 +367,7 @@ export function App() {
               </div>
             </div>
 
-            <div className="case-row">
+            <div className="case-row" id="evidence">
               <section className="panel" aria-labelledby="map-title">
                 <header className="panel-head">
                   <h2 id="map-title">Service map</h2>
@@ -341,19 +386,25 @@ export function App() {
         )}
       </main>
 
-      <footer>
-        Runs in your browser. Nothing is uploaded. MIT licensed.
-      </footer>
+      <SignOff />
     </div>
   );
 }
 
-/** The logo: a coffin outline with a spark. Decorative. */
-function Logo() {
+/** The footer: the mark drawn large when it comes into view, then the small print and credits. */
+function SignOff() {
+  const { ref, seen } = useSeen<HTMLElement>();
   return (
-    <svg className="logo-mark" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true" focusable="false">
-      <path d="M11 3h10l5 8-4 18H10L6 11z" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
-      <path d="M17.5 8l-5 8h4l-2 8 6-9h-4z" fill="currentColor" />
-    </svg>
+    <footer ref={ref} className={`signoff${seen ? ' seen' : ''}`}>
+      <div className="signoff-mark">
+        <Logo size={64} className="big" />
+        <span className="signoff-name">Autopsy</span>
+      </div>
+      <p>
+        Runs in your browser. Nothing is uploaded. MIT licensed.
+        <br />
+        Photos: "Street Light in Fog" by josbert.lonnee (public domain) and "a foggy night in the woods" by maphler (CC0), both on Flickr, found via Openverse.
+      </p>
+    </footer>
   );
 }

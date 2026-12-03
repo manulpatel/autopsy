@@ -1,3 +1,4 @@
+import { EmptyEvidence } from './art';
 import { useState } from 'react';
 import { assertionOf, claimsOf, tally } from '../claims';
 import { readable } from '../graph';
@@ -122,6 +123,7 @@ export function Claims({ text, onText, results, error, available, active, onLoad
       )}
       {empty && (
         <div className="empty" role="status">
+          <EmptyEvidence />
           <p>
             No postmortem is loaded.{available.length > 0 ? ' Choose one above, or ' : ' '}
             <button className="text inline" onClick={() => setEditing(true)}>

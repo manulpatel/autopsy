@@ -61,6 +61,6 @@ Backend/SRE engineers writing postmortems, and anyone who needs to share one
 incident's evidence without sharing production access.
 
 ## Look
-A calm instrument for engineers. Identity comes from the name and the logo, not from a
-theme: no theme words, no decoration. The answer and the evidence come first
-(`docs/DESIGN.md`).
+Kiroween edition: a spectrum analyser in a dark room at 3 a.m. The horror is in the
+atmosphere, not in the words; it must still read as a professional tool. The answer and the
+evidence come first (`docs/DESIGN.md`).

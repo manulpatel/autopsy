@@ -10,7 +10,6 @@ interface Props {
   selected: string | null;
   onSelect: (service: string) => void;
   /** `specimen`: the landing-page drawing. Not focusable; its caption carries the text. */
-  variant?: 'case' | 'specimen';
 }
 
 /** Room above the top row for change markers. */
@@ -19,9 +18,8 @@ const MARK_TOP = 22;
 const MARK_GAP = 48;
 
 /** The service call graph, colored by each service's health in one bucket. */
-export function ServiceGraph({ bundle, report, bucket, selected, onSelect, variant = 'case' }: Props) {
+export function ServiceGraph({ bundle, report, bucket, selected, onSelect }: Props) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
-  const interactive = variant === 'case';
   const { nodes, edges, width, height } = layout(bundle);
   const pos = new Map(nodes.map((n) => [n.name, n] as const));
   const byName = new Map(report.services.map((s) => [s.service, s] as const));
@@ -43,12 +41,11 @@ export function ServiceGraph({ bundle, report, bucket, selected, onSelect, varia
 
   return (
     <svg
-      className={`graph${variant === 'specimen' ? ' specimen-graph' : ''}`}
+      className="graph"
       viewBox={`0 ${-top} ${width} ${height + top}`}
       preserveAspectRatio="xMidYMid meet"
-      {...(interactive
-        ? { role: 'img', 'aria-label': 'Service call graph colored by health at the selected time' }
-        : { 'aria-hidden': true })}
+      role="img"
+      aria-label="Service call graph colored by health at the selected time"
     >
       <defs>
         <marker id={`arrow-${uid}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
@@ -88,17 +85,13 @@ export function ServiceGraph({ bundle, report, bucket, selected, onSelect, varia
             key={n.name}
             transform={`translate(${n.x},${n.y})`}
             className={`node ${h}${selected === n.name ? ' selected' : ''}`}
-            {...(interactive
-              ? {
-                  onClick: () => onSelect(n.name),
-                  tabIndex: 0,
-                  role: 'button',
-                  'aria-label': `${n.name}: ${percent(r)} errors${isRoot ? ', root cause' : ''}`,
-                  onKeyDown: (ev: KeyboardEvent) => {
-                    if (ev.key === 'Enter' || ev.key === ' ') onSelect(n.name);
-                  },
-                }
-              : {})}
+            onClick={() => onSelect(n.name)}
+            tabIndex={0}
+            role="button"
+            aria-label={`${n.name}: ${percent(r)} errors${isRoot ? ', root cause' : ''}`}
+            onKeyDown={(ev: KeyboardEvent) => {
+              if (ev.key === 'Enter' || ev.key === ' ') onSelect(n.name);
+            }}
           >
             <rect width={NODE_W} height={NODE_H} rx={4} />
             <text x={10} y={17} className="node-name">

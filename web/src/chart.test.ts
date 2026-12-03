@@ -4,7 +4,7 @@ import { gunzipSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import { seriesOf } from './graph';
 import type { BundleJson, FaultSite, Report } from './types';
-import { barRects, bars, focusOf, peakIndex, summary } from './chart';
+import { barRects, bars, focusOf, heroCaption, peakIndex, summary } from './chart';
 
 const pts = (rates: (number | null)[]) => rates.map((rate, i) => ({ bucket: 1000 + i * 10, rate }));
 
@@ -94,5 +94,11 @@ describe('focusOf', () => {
   });
   it('returns null for an empty report', () => {
     expect(focusOf(report([]))).toBeNull();
+  });
+  it('writes the hero caption from the same focus', () => {
+    expect(heroCaption(report([site('payment', 50, 900), site('email', 60)]))).toBe(
+      'payment broke at 00:00:50 UTC. Most likely cause: chg-payment, payment flag. The engine also flagged 1 more service.',
+    );
+    expect(heroCaption(report([]))).toBe('No incident detected in this recording.');
   });
 });

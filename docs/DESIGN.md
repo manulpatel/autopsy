@@ -1,8 +1,20 @@
 # Design of the viewer
 
-The viewer is a tool for engineers reading an incident, most of them on a laptop. It
-should look like a calm instrument, not a poster. The rules below are what the code
-follows; `.kiro/steering/visual-design.md` is the same list in short form, for Kiro.
+## The world (Kiroween redesign)
+
+A spectrum analyser left running under a streetlight on a foggy night. Two real photographs
+(public domain, `web/src/img/CREDITS.md`) carry the atmosphere: a streetlight in fog above the
+landing instrument and, fainter, behind the case verdict; foggy woods behind the case list.
+The interface over them stays quiet: graphite neutrals, hairlines, one lantern accent. The
+incident appears as a spectrogram (every service a row, every 10 s a cell); where the fault is,
+the signal brightens from teal through amber into red. The horror is in the photographs, the
+gothic voice and two moments of motion; answers stay literal ("payment broke at 17:10:30 UTC").
+
+Passed through the `unslop` skill (heydamir/unslop, CC BY 4.0): no washes, glows, noise
+textures, uppercase tracked labels, unicode glyphs as icons, or hover lifts.
+
+Audience: Kiroween judges first, then engineers. It should feel made for Halloween and still
+read as a professional tool.
 
 ## What a first-time visitor sees
 1. **Landing page.** One question ("An AI wrote your postmortem. Is it true?"), one
@@ -19,39 +31,52 @@ follows; `.kiro/steering/visual-design.md` is the same list in short form, for K
 | Rule | How |
 |---|---|
 | One primary action per screen | One filled button on the landing page. Everything else is outlined or a text link |
-| Progressive disclosure | Each panel has a title and at most one line of help. A supported claim shows its sentence only; its structured check and the engine's reasoning open on click. Contradicted, unverifiable and misworded claims show the reasoning at once, because that is where the problem is. Traces, the postmortem JSON and the "not suspects" list are collapsed |
-| Use the width | Desktop first: content up to 1360 px, two columns (main panel and a 400 px side column). Below 1100 px the columns stack; below 560 px the map scrolls sideways inside its own box |
-| Colour means something | Warm black and bone for the page. **Blood red** is the brand (the logo spark, the hairline across the top, the question "Is it true?", the step numbers) and also means failure, so a red thing on this page is either the brand or something broken. **Ember orange** marks changes and anything you can click. **Violet** means unverifiable or a wording mismatch (and the AI in the drawings). **Green** means supported. Amber is kept for a service that is slightly worse. No gradients except one static red glow at the top right, no grain, no animation except the replay |
-| Two typefaces | IBM Plex Sans for text, IBM Plex Mono for ids, numbers and times. Both bundled with the site |
-| Cards and drawings | Each is computed from the report or explains an idea without numbers. "What happened" is a four-step flow (change, broke first, spread to, undone) from `chain.ts`; the claims have a verdict bar; each suspect has a score bar; "How it works" has one small drawing per step. Nothing shows a number the data does not hold |
-| Honest charts | The error-rate chart draws one bar per 10-second bucket on a fixed 0 to 100% scale. A 0% bucket draws nothing, a bucket without requests is a thin grey mark, nothing is invented to look alive |
-| Readable engine text | Engine and bundle text shows clock times next to unix seconds and real arrows (`→`). The AI's own sentences are shown exactly as written, because that is what the wording check compares |
-| Hide zero | The claim tally shows only non-zero counts ("10 claims · 10 supported") |
-| Plain words | No theme vocabulary in the interface. The product name and the logo carry the identity |
-| No localhost links | The viewer never builds a link to a tracing tool (an earlier template defaulted to `localhost:8080` and looked broken). Example trace ids are shown as plain text to copy |
-| No technology list | The page names Kiro and MCP once, where they do the work (step 2). The stack is in the README |
-| Motion | Only the landing-page replay (one bucket every 350 ms, pauses on hover, off-screen and in a hidden tab). Under `prefers-reduced-motion` it shows one still frame |
+| Progressive disclosure | Each panel has a title and at most one line of help. Details open on click |
+| Use the width | Desktop first: content up to 1360 px. Hero: the headline spans the width, then lead and buttons (4 of 12 columns) beside the instrument (8). Case view: two columns (main and a 400 px side). Below 900 px everything stacks; phones never scroll sideways (the case spectrogram scrolls inside its own box) |
+| The spectrogram (`spectrum.ts`, `Spectrum.tsx`) | One row per service, one cell per 10 s bucket. Fixed scale for every recording: level 0 below 0.1%, then 0.1%, 5%, 15%, 30%, 60%+. A bucket without requests is a thin grey dash, never a dark cell. Root candidates first, then other anomalous services, then the rest. Change marks: lantern for the top suspect, grey for others, dashed for an undo. Onset is a dotted bone line. Hover shows service, time and rate in one line under it |
+| Red is earned | Red only for failure: the two highest spectrogram levels (30% and up), failing nodes and bars, contradicted claims, and the brand (logo trace, top hairline, "Is it true?"). Amber is the 15% level and warnings; it is not red |
+| Colour means something | Lantern orange `--accent` marks changes and anything clickable; violet unverifiable; green supported. Colours only through the tokens in `:root` of `web/src/styles.css` |
+| Type | Pirata One (a readable blackletter) for the wordmark and the one question "Is it true?" only. Big Shoulders Display (600, uppercase) for the hero line, section titles and the case verdict. IBM Plex Sans for text, IBM Plex Mono for ids, numbers and times. All three bundled (`web/src/fonts`, `@fontsource`) |
+| Chart text | The spectrogram's SVG viewBox is its measured pixel width, so 1 unit is 1 px: labels are 14 px in the hero, 12 px in the case view, legend 13 px. Narrow screens (under 520 px) shrink the label column instead of the text. The legend states the exact bins (0%, under 5%, 5 to 15%, 15 to 30%, 30 to 60%, 60%+) |
+| Hero buttons | Both are 360 px wide and 52 px high; only the fill says which is primary |
+| Case list | A stage: a bundled CC0 photo behind (darkened, `web/src/img/CREDITS.md`), one large file card for the real recording, three smaller for the synthetic ones. Each card has a file-name bar, a framed glass slide with corner marks holding the computed spectrogram, and three counted facts (services, window length, changes). Borders are `--border-strong` so cards never merge |
+| Covers | Each case in the list shows its own recording as a small spectrogram, computed in the browser from the shipped file. `web/public/cover.png` (social card) and `docs/img/banner.png` are screenshots of the real page, regenerated by rendering the landing page with reduced motion |
+| Case view | A sticky bar with three numbered steps (What broke, Is the postmortem true, The evidence) that mark the one on screen, and the export buttons. The verdict sits beside a claim score (supported out of total, counted from the engine's results) that links to the claims |
+| Source link | "Dissect the code" with a drawn scalpel icon |
+| Footer | The mark drawn large when it scrolls into view, then the small print and photo credits |
+| Icon | A scene marker (the tent beside evidence) with the incident's red trace cutting through it. Same drawing as favicon and wordmark (`components/art.tsx`); it draws itself on load (tent, ground, then the trace). Verdict badges use drawn marks, not text glyphs. The earlier sheet ghost was dropped because it read as a Pac-Man ghost. Loading: the trace draws itself on a loop. Empty state: an empty marker |
+| Atmosphere | Real photographs only, masked into the page black. No gradients, glows, noise or scan lines. When the sweep reaches the onset, the streetlight fails once together with the question |
+| Motion | Reviewed with the `review-animations`, `animation-performance` and `choreograph` skills. One lead at a time: headline lines surface (600 ms, 110 ms steps, 6 px blur), lead and buttons rise at 330 ms, then the sweep starts at 800 ms (one bucket per 90 ms, 3.2 s pause, repeats; pauses on hover, off-screen, hidden tab). "Is it true?" flickers once at the moment the scan line reaches the onset, not on a timer. The sweep is composite-only: cells are memoised and never change; a veil and the scan line move by `transform`. Fog moves by `transform` on an oversized layer. Logo flicker and cover sweep run only for a real pointer hover. Card press: `scale(0.985)`, 160 ms. Easing `cubic-bezier(0.23, 1, 0.32, 1)`. Under `prefers-reduced-motion`: a 300 ms fade only, the full recording, no sweep, fog or flicker |
+| Honest drawings | Every cell, bar and node comes from the bundle or the report. Charts use a fixed 0 to 100% scale; nothing is drawn for data that is not there |
+| Readable engine text | Engine text goes through `readable()`. The AI's sentences are shown exactly as written |
+| Plain words | No theme vocabulary in labels or answers |
+| No localhost links | The viewer never builds a link to a tracing tool. Example trace ids are plain text |
+| No technology list | Kiro and MCP are named once, where they do the work (step 2) |
 
 ## Contrast (WCAG 2.2, from relative luminance)
 Text needs 4.5:1, controls and the focus ring 3:1.
-
 | Pair | Ratio |
 |---|---|
-| bone `#ece6dc` on surface `#161313` | 14.9 |
-| secondary text `#b4aba0` on surface | 8.2 |
-| tertiary text `#948a80` on surface / on a node `#1c1818` | 5.5 / 5.2 |
-| ember `#f2975a` on surface | 8.2 |
-| red text `#f2766c` on surface / on its tint `#2a1313` | 6.7 / 6.3 |
-| violet `#bba6ea` on its tint `#211a31` | 7.8 |
-| green `#78c79d` on its tint `#12231a` | 8.2 |
-| amber `#dcb64e` on its tint `#2a2411` | 8.0 |
-| white on `#c93c37` (step numbers, ROOT tag) | 5.0 |
-| primary button `#0e0c0c` on bone | 15.7 |
-| blood `#d6453d` for shapes on surface | 4.2 (shapes only, never text) |
+| bone `#e6e8e3` on surface `#0d0f12` | 15.6 |
+| secondary `#a9aea8` on surface | 8.5 |
+| tertiary `#8a908b` on surface / on `#13161a` / on instrument glass `#0b0e11` | 5.9 / 5.6 / 5.9 |
+| lantern `#f0a45c` on surface | 9.3 |
+| red text `#ff7a6e` on surface / on its tint `#2a1012` / hero on page `#07080a` | 7.5 / 7.0 / 7.9 |
+| violet `#bba8ff` on its tint `#1c1830` | 8.3 |
+| green `#7fd3a3` on its tint `#0f2219` | 9.3 |
+| amber `#e2bd52` on its tint `#29230f` | 8.7 |
+| white on `#c2352c` (step numbers, ROOT tag) | 5.5 |
+| primary button `#07080a` on bone | 16.2 |
+| blood `#e0483c` for shapes on surface | 4.7 (shapes only) |
+| spectrogram levels against the empty cell `#14181c`: 30% red / 15% amber / 5% green / 0.1% teal | 4.4 / 7.4 / 2.7 / 1.4 |
 
-Computed with the WCAG relative-luminance formula from the hex values in `web/src/styles.css`.
+The two lowest spectrogram levels are deliberately faint (they are near-normal). The hover
+read-out and the error-rate chart give every value as text. Computed with the WCAG formula
+from the hex values in `web/src/styles.css`.
 
 ## What was tried and dropped (spec 14, the first themed look)
+
+Kept as a warning for the Kiroween look: the mood may not replace or hide the answer.
 A "coroner's console" theme: condensed display type, a drafting grid with grain and a
 vignette, corner brackets, ink-stamp verdicts, a heartbeat line, theme words beside the
 literal ones ("time of death", "toe tag", "exhibit"), a strip listing six technologies.

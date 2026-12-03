@@ -20,7 +20,7 @@ export function Suspects({ report, excluded, onToggle }: Props) {
     <section className="panel" aria-labelledby="suspects-title">
       <header className="panel-head">
         <h2 id="suspects-title">Suspect changes</h2>
-        <p className="panel-sub">Changes made before the failure, closest first.</p>
+        <p className="panel-sub">Changes made before the failure, closest first</p>
       </header>
       {report.ranking.length === 0 && !sites && <p className="muted">No change qualifies as a suspect.</p>}
       {sites ? (

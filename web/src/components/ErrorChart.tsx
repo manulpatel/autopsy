@@ -15,7 +15,6 @@ interface Props {
   width?: number;
   height?: number;
   /** `specimen`: decorative on the landing page (its caption carries the text). */
-  variant?: 'case' | 'specimen';
   /** Extra marks in the same coordinates (change ticks): gets the x scale and the plot box. */
   children?: (x: (secs: number) => number, width: number, height: number) => ReactNode;
 }
@@ -48,7 +47,7 @@ function titleFor(service: string | null, room: number): string {
  * Error rate of one service, one bar per 10-second bucket, on a fixed 0 to 100% scale.
  * A bar is red where the service map would colour the node red.
  */
-export function ErrorChart({ bundle, report, service, index, onset, width: initial = 760, height = 120, variant = 'case', children }: Props) {
+export function ErrorChart({ bundle, report, service, index, onset, width: initial = 760, height = 120, children }: Props) {
   // Draw in real pixels: a scaled viewBox would make the labels 16 px on a wide screen
   // and 5 px on a phone.
   const box = useRef<HTMLDivElement | null>(null);
@@ -83,8 +82,9 @@ export function ErrorChart({ bundle, report, service, index, onset, width: initi
         viewBox={`0 0 ${width} ${height}`}
         width={width}
         height={height}
-        className={`chart chart-${variant}`}
-        {...(variant === 'specimen' ? { 'aria-hidden': true } : { role: 'img', 'aria-label': text })}
+        className="chart chart-case"
+        role="img"
+        aria-label={text}
       >
         <line x1={0} x2={width} y1={TOP} y2={TOP} className="chart-grid" />
         <line x1={0} x2={width} y1={(TOP + bottom) / 2} y2={(TOP + bottom) / 2} className="chart-grid" />

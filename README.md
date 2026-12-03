@@ -1,5 +1,7 @@
 # Autopsy
 
+![Autopsy: an AI wrote your postmortem. Is it true?](docs/img/banner.png)
+
 **AI postmortems where every claim is checked against the evidence.**
 A flight recorder for microservice incidents: record an incident into one small
 file, let an AI (Kiro) investigate and write the postmortem, and have a Rust

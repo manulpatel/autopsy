@@ -29,9 +29,11 @@ interface Options {
   /** The still frame, and where the loop starts. */
   startAt: number;
   still: boolean;
+  /** Hold the current frame (a pause button). Unlike `still`, it does not jump back to `startAt`. */
+  frozen?: boolean;
 }
 
-export function usePlayback(count: number, { stepMs, endPauseMs, startAt, still }: Options) {
+export function usePlayback(count: number, { stepMs, endPauseMs, startAt, still, frozen = false }: Options) {
   const [index, setIndex] = useState(startAt);
   const [hover, setHover] = useState(false);
   const [onScreen, setOnScreen] = useState(true);
@@ -57,7 +59,7 @@ export function usePlayback(count: number, { stepMs, endPauseMs, startAt, still 
     if (still) setIndex(startAt);
   }, [still, startAt]);
 
-  const paused = still || hover || !onScreen || tabHidden || count <= 1;
+  const paused = still || frozen || hover || !onScreen || tabHidden || count <= 1;
 
   // A setTimeout chain, one step per render: easy to pause, and timers never pile up.
   useEffect(() => {

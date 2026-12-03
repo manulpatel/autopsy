@@ -1,6 +1,6 @@
 // Pure maths for the error-rate chart (case view and landing-page replay).
 // No React and no WebAssembly here, so everything is unit-tested in chart.test.ts.
-import { clock, healthOf, percent, type Health } from './graph';
+import { clock, healthOf, percent, readable, type Health } from './graph';
 import type { Report } from './types';
 
 /** One 10-second bucket of one service. */
@@ -125,4 +125,15 @@ export function focusOf(report: Report): Focus | null {
     suspect: top ? { change: top.change, description: top.description } : null,
     others: Math.max(0, report.root_candidates.length - 1),
   };
+}
+
+/** One sentence that says what the drawing shows, built from the report. */
+export function heroCaption(report: Report): string {
+  const f = focusOf(report);
+  if (!f || report.incident_onset === null) return 'No incident detected in this recording.';
+  const when = f.onset === null ? '' : ` at ${clock(f.onset)} UTC`;
+  const cause = f.suspect ? ` Most likely cause: ${f.suspect.change}, ${readable(f.suspect.description)}.` : ' No change qualifies as the cause.';
+  const others =
+    f.others > 0 ? ` The engine also flagged ${f.others} more service${f.others === 1 ? '' : 's'}.` : '';
+  return `${f.service} broke${when}.${cause}${others}`;
 }

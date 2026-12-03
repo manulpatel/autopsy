@@ -14,7 +14,7 @@ export function Evidence({ report, service }: Props) {
       <section className="panel" aria-labelledby="evidence-title">
         <header className="panel-head">
           <h2 id="evidence-title">Evidence</h2>
-          <p className="panel-sub">Click a service on the map to see its numbers.</p>
+          <p className="panel-sub">Click a service on the map to see its numbers</p>
         </header>
       </section>
     );
