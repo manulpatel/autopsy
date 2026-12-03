@@ -75,6 +75,16 @@ cargo run -p autopsy-recorder -- analyze incident.autopsy
 cd web && npm install && npm start
 ```
 
+## Hosting the viewer
+
+The viewer is a static site (`web/dist`, about 2 MB) with no server, so any static host works.
+
+- **Cloudflare Pages** (free): `npx wrangler login` once, then `cd web && npm run deploy:cloudflare`.
+  It serves at `https://autopsy-postmortem.pages.dev` (change `--project-name` in `web/package.json`
+  for another name). `web/public/_headers` adds security and caching headers there.
+- The "Dissect the code" link appears only when `VITE_SOURCE_URL` is set at build time, for example
+  `VITE_SOURCE_URL=https://example.org/autopsy npm run build`.
+
 ## Layout
 | Path | What |
 |---|---|

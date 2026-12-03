@@ -1,0 +1,12 @@
+# Cloudflare Pages response headers (ignored by other hosts). The page's own CSP is a
+# <meta> tag in index.html; these add what a meta tag cannot set.
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  X-Frame-Options: DENY
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
+  Cross-Origin-Opener-Policy: same-origin
+
+# Vite puts a content hash in every asset name, so they never change.
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable

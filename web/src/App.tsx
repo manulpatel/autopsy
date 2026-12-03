@@ -17,7 +17,9 @@ import type { BundleJson, ClaimResult, Report, SampleIndexEntry, HeroData } from
 const SAMPLES = `${import.meta.env.BASE_URL}samples/`;
 /** The real recording the landing page replays. */
 const HERO_BUNDLE = 'real-payment-failure.autopsy';
-const SOURCE_URL = 'https://github.com/manulpatel/autopsy';
+/** Where "Dissect the code" points. Set at build time (`VITE_SOURCE_URL=... npm run build`);
+ *  without it the link is not shown, so a deploy never names an account by accident. */
+const SOURCE_URL: string | undefined = import.meta.env.VITE_SOURCE_URL || undefined;
 
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -270,9 +272,11 @@ export function App() {
           <span className={`engine${engineReady ? ' ready' : ''}`} role="status" title={engineText}>
             {engineReady ? 'engine ready' : <><TraceLoader label="Starting the engine" width={56} /> Starting the engine…</>}
           </span>
-          <a className="dissect" href={SOURCE_URL} target="_blank" rel="noopener noreferrer">
-            <Scalpel /> <span className="dissect-text">Dissect the code</span>
-          </a>
+          {SOURCE_URL && (
+            <a className="dissect" href={SOURCE_URL} target="_blank" rel="noopener noreferrer">
+              <Scalpel /> <span className="dissect-text">Dissect the code</span>
+            </a>
+          )}
         </div>
       </header>
 
