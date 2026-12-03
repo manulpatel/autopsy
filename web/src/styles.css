@@ -1,5 +1,5 @@
 /* Autopsy viewer. Rules: docs/DESIGN.md and .kiro/steering/visual-design.md.
-   World: a spectrum analyser left running in a dark room at 3 a.m. Cold black glass, phosphor
+   World: a spectrum analyser left running under a streetlight on a foggy night. Graphite glass,
    bone text, signal that brightens from teal to amber; red only past the failing line.
    Colours live ONLY in :root. Contrast numbers are in docs/DESIGN.md. */
 @font-face { font-family: 'Pirata One'; font-style: normal; font-weight: 400; font-display: swap;
@@ -196,11 +196,11 @@ button.text.inline { padding: 0; font-size: inherit; }
 @keyframes tube { 0%, 100% { opacity: 1; } 8% { opacity: 0.25; } 11% { opacity: 1; } 34% { opacity: 0.55; } 37% { opacity: 1; } 39% { opacity: 0.2; } 43% { opacity: 1; } }
 @keyframes surface { from { opacity: 0.2; filter: blur(6px); transform: translateY(0.14em); } to { opacity: 1; filter: blur(0); transform: none; } }
 
-/* The instrument: black glass, faint scan lines, a red bloom. */
+/* The instrument: a dark glass panel over the scene. */
 .hero-scope { position: relative; min-height: 360px; background: color-mix(in srgb, #090b0e 88%, transparent); border: 1px solid var(--border-strong); border-radius: 12px; padding: 24px 24px 16px; box-shadow: 0 24px 60px -32px #000, inset 0 1px 0 #ffffff10; overflow: hidden; }
-.specimen-caption { font-size: 0.95rem; color: var(--text-2); margin-top: 14px; }
-.specimen-caption .text.inline { font-size: 0.95rem; }
-.specimen-caption .tag { margin: 0 6px 0 0; }
+.hero-caption { font-size: 0.95rem; color: var(--text-2); margin-top: 14px; }
+.hero-caption .text.inline { font-size: 0.95rem; }
+.hero-caption .tag { margin: 0 6px 0 0; }
 
 /* Spectrogram (all variants) */
 .spectrum-svg { display: block; width: 100%; height: auto; touch-action: pan-y; }

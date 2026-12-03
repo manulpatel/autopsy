@@ -18,7 +18,8 @@ Full rules and the reasons: `docs/DESIGN.md`. Short form:
 - Atmosphere comes from the public-domain photographs in `web/src/img` only. No gradients,
   glows, noise, scan lines, pumpkins or dripping type. Gothic type (Pirata One) only for the
   wordmark and "Is it true?".
-- Motion: the hero sweep, one headline surface, one tube flicker, hover sweeps. All off under
+- Motion: the hero sweep (pausable), one headline surface, the question and streetlight failing
+  once at the onset, the logo drawing itself. Hover changes colour only. All off under
   `prefers-reduced-motion`.
 - Four typefaces, all bundled: Pirata One (gothic, two uses), Big Shoulders Display, IBM Plex Sans, IBM Plex Mono.
 - Every drawn shape comes from the bundle or the report. Charts use a fixed 0 to 100% scale.

@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { focusOf, heroCaption } from '../chart';
 import { clock } from '../graph';
 import { factsOf } from '../spectrum';
-import type { BundleJson, Report, SampleIndexEntry, SpecimenData } from '../types';
+import type { BundleJson, Report, SampleIndexEntry, HeroData } from '../types';
 import { useReducedMotion, usePlayback } from '../usePlayback';
 import { TraceLoader } from './art';
 import { HowItWorks } from './HowItWorks';
@@ -10,7 +10,7 @@ import { Spectrum } from './Spectrum';
 
 interface Props {
   samples: SampleIndexEntry[];
-  specimen: SpecimenData;
+  hero: HeroData;
   /** Each case's recording, analysed, for its cover. Missing while loading or on error. */
   covers: Record<string, { bundle: BundleJson; report: Report }>;
   onOpen: (entry: SampleIndexEntry, postmortem?: string) => void;
@@ -21,14 +21,14 @@ interface Props {
 const REAL_BUNDLE = 'real-payment-failure.autopsy';
 
 /** The first screen: the question, the one-sentence answer, and the real recording sweeping in. */
-export function Landing({ samples, specimen, covers, onOpen, onFiles }: Props) {
+export function Landing({ samples, hero, covers, onOpen, onFiles }: Props) {
   const real = samples.find((s) => s.bundle === REAL_BUNDLE);
   const kiro = real?.postmortems[0];
   const draft = real?.postmortems.find((p) => p.file.endsWith('.from-memory.json'));
   const openReal = () => {
     if (real) onOpen(real, kiro?.file);
   };
-  const data = specimen !== 'loading' && specimen !== null ? specimen : null;
+  const data = hero !== 'loading' && hero !== null ? hero : null;
   // The question flickers once, when the sweep first reaches the failure.
   const [flicker, setFlicker] = useState(false);
 
@@ -57,7 +57,7 @@ export function Landing({ samples, specimen, covers, onOpen, onFiles }: Props) {
             </div>
           </div>
         </div>
-        {specimen === 'loading' && (
+        {hero === 'loading' && (
           <div className="hero-scope loading" aria-hidden="true">
             <TraceLoader label="Reading the recording" />
           </div>
@@ -177,7 +177,7 @@ function HeroScope({ bundle, report, onOpen, onOnset }: { bundle: BundleJson; re
           </button>
         )}
       </div>
-      <figcaption className="specimen-caption">
+      <figcaption className="hero-caption">
         <span className="tag real">Real recording</span> {heroCaption(report)}{' '}
         <button className="text inline" onClick={onOpen}>
           Open it

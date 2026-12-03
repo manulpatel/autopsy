@@ -1,5 +1,7 @@
 # Requirements: 14 — The forensic viewer (themed look, second pass)
 
+> Superseded by spec 16 (the Kiroween viewer). Kept as a record of what was built and why.
+
 > **Superseded on 2026-12-03 by spec 15 (`../15-quiet-viewer/`).** The look described here was built, then replaced: it read as a template and hid the answer. Kept as a record of what was tried.
 
 ## Introduction

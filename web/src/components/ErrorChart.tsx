@@ -14,7 +14,6 @@ interface Props {
   /** Width before the first measurement (and in tests); the chart then draws at its real width. */
   width?: number;
   height?: number;
-  /** `specimen`: decorative on the landing page (its caption carries the text). */
   /** Extra marks in the same coordinates (change ticks): gets the x scale and the plot box. */
   children?: (x: (secs: number) => number, width: number, height: number) => ReactNode;
 }

@@ -19,13 +19,17 @@ read as a professional tool.
 ## What a first-time visitor sees
 1. **Landing page.** One question ("An AI wrote your postmortem. Is it true?"), one
    sentence that says what Autopsy does, one primary button (the real recording with the
-   postmortem Kiro wrote) and one secondary button (a draft with wrong claims). On the
-   right, the real recording replayed from the file: service map and error rate.
-   Below: three steps (Record, Write, Check) and the list of cases, one **Open** each.
-2. **Case view.** The engine's answer as a title ("payment broke at 17:10:30 UTC") with
-   the cause on the line under it. Then the claims, because checking them is the point;
-   suspects and notes beside them. Below: the service map with the timeline, and the
-   numbers for the selected service beside it.
+   postmortem Kiro wrote) and one secondary button (a draft with wrong claims), both the
+   same size. Beside them, under a streetlight in fog, the real recording sweeps in as a
+   spectrogram, with a pause button. Below: three steps (Record, Write, Check), then the
+   cases on a stage: the real recording as one large card, the synthetic ones smaller,
+   each with its own computed spectrogram and counted facts.
+2. **Case view.** A sticky bar with three steps (What broke, Is the postmortem true, The
+   evidence) and the export buttons. The engine's answer as a title ("payment broke at
+   17:10:30 UTC") with the cause under it and the claim score beside it. Then the
+   "what happened" flow, the spectrogram of every service, the claims with suspects and
+   notes beside them, and the service map with the timeline and the selected service's
+   numbers.
 
 ## Rules
 | Rule | How |
@@ -46,7 +50,7 @@ read as a professional tool.
 | Footer | The mark drawn large when it scrolls into view, then the small print and photo credits |
 | Icon | A scene marker (the tent beside evidence) with the incident's red trace cutting through it. Same drawing as favicon and wordmark (`components/art.tsx`); it draws itself on load (tent, ground, then the trace). Verdict badges use drawn marks, not text glyphs. The earlier sheet ghost was dropped because it read as a Pac-Man ghost. Loading: the trace draws itself on a loop. Empty state: an empty marker |
 | Atmosphere | Real photographs only, masked into the page black. No gradients, glows, noise or scan lines. When the sweep reaches the onset, the streetlight fails once together with the question |
-| Motion | Reviewed with the `review-animations`, `animation-performance` and `choreograph` skills. One lead at a time: headline lines surface (600 ms, 110 ms steps, 6 px blur), lead and buttons rise at 330 ms, then the sweep starts at 800 ms (one bucket per 90 ms, 3.2 s pause, repeats; pauses on hover, off-screen, hidden tab). "Is it true?" flickers once at the moment the scan line reaches the onset, not on a timer. The sweep is composite-only: cells are memoised and never change; a veil and the scan line move by `transform`. Fog moves by `transform` on an oversized layer. Logo flicker and cover sweep run only for a real pointer hover. Card press: `scale(0.985)`, 160 ms. Easing `cubic-bezier(0.23, 1, 0.32, 1)`. Under `prefers-reduced-motion`: a 300 ms fade only, the full recording, no sweep, fog or flicker |
+| Motion | Reviewed with the `review-animations`, `animation-performance` and `choreograph` skills and audited with `unslop`. One lead at a time: the logo draws itself (tent, ground, then the trace); the headline lines surface (600 ms, 110 ms steps, 6 px blur); lead and buttons rise at 330 ms; the sweep starts at 800 ms (one bucket per 90 ms, 3.2 s pause, repeats; a Pause button, and it also pauses on hover, off-screen and in a hidden tab). "Is it true?" flickers and the streetlight fails once, at the moment the scan line reaches the onset. The sweep is composite-only: cells are memoised; a veil and the scan line move by `transform`. Hover: colour and border changes only; the logo trace redraws, the scalpel tilts. The footer mark draws itself when scrolled into view. Card press: `scale(0.98)`, 160 ms. Easing `cubic-bezier(0.22, 1, 0.36, 1)`. Under `prefers-reduced-motion`: a 300 ms fade only, the full recording, every drawing complete and still |
 | Honest drawings | Every cell, bar and node comes from the bundle or the report. Charts use a fixed 0 to 100% scale; nothing is drawn for data that is not there |
 | Readable engine text | Engine text goes through `readable()`. The AI's sentences are shown exactly as written |
 | Plain words | No theme vocabulary in labels or answers |

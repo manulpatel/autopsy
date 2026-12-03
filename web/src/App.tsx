@@ -12,11 +12,11 @@ import { Suspects } from './components/Suspects';
 import { Timeline } from './components/Timeline';
 import { analyze, checkClaims, inspect, loadEngine, version } from './engine';
 import { clock, readable } from './graph';
-import type { BundleJson, ClaimResult, Report, SampleIndexEntry, SpecimenData } from './types';
+import type { BundleJson, ClaimResult, Report, SampleIndexEntry, HeroData } from './types';
 
 const SAMPLES = `${import.meta.env.BASE_URL}samples/`;
 /** The real recording the landing page replays. */
-const SPECIMEN_BUNDLE = 'real-payment-failure.autopsy';
+const HERO_BUNDLE = 'real-payment-failure.autopsy';
 const SOURCE_URL = 'https://github.com/manulpatel/autopsy';
 
 function message(e: unknown): string {
@@ -49,7 +49,7 @@ export function App() {
   const [pmError, setPmError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [specimen, setSpecimen] = useState<SpecimenData>('loading');
+  const [hero, setHero] = useState<HeroData>('loading');
   /** Every shipped case, analysed once for its cover on the landing page. */
   const [covers, setCovers] = useState<Record<string, { bundle: BundleJson; report: Report }>>({});
 
@@ -72,15 +72,15 @@ export function App() {
   useEffect(() => {
     if (!engineReady) return;
     let live = true;
-    fetch(`${SAMPLES}${SPECIMEN_BUNDLE}`)
+    fetch(`${SAMPLES}${HERO_BUNDLE}`)
       .then((r) => (r.ok ? r.arrayBuffer() : Promise.reject(new Error(`HTTP ${r.status}`))))
       .then((buf) => {
         const b = new Uint8Array(buf);
         const data = { bundle: inspect(b), report: analyze(b, []) };
-        if (live) setSpecimen(data);
+        if (live) setHero(data);
       })
       .catch(() => {
-        if (live) setSpecimen(null);
+        if (live) setHero(null);
       });
     return () => {
       live = false;
@@ -284,7 +284,7 @@ export function App() {
         )}
 
         {!open && (
-          <Landing samples={samples} specimen={specimen} covers={covers} onOpen={(e, pm) => void loadSample(e, pm)} onFiles={(f) => void loadFiles(f)} />
+          <Landing samples={samples} hero={hero} covers={covers} onOpen={(e, pm) => void loadSample(e, pm)} onFiles={(f) => void loadFiles(f)} />
         )}
 
         {open && (

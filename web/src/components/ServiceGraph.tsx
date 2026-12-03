@@ -9,7 +9,6 @@ interface Props {
   bucket: number;
   selected: string | null;
   onSelect: (service: string) => void;
-  /** `specimen`: the landing-page drawing. Not focusable; its caption carries the text. */
 }
 
 /** Room above the top row for change markers. */

@@ -23,7 +23,9 @@ services --OTLP/HTTP--> collector --copy--> autopsy-recorder (Rust, one binary)
 - **autopsy-recorder** is the only part that does I/O: an axum HTTP server, a tokio
   task that owns all state, and the exporters (file, snapshot).
 - **autopsy-wasm** is a thin wrapper: bytes or text in, JSON text out.
-- **web/** is a static React site. It works with the network off once loaded.
+- **web/** is a static React site. It works with the network off once loaded: fonts
+  and images are bundled, and every chart (the spectrogram, the service map, the
+  error-rate bars) is drawn from the bundle and the report in the browser.
 
 ## What it keeps, and what that costs
 Autopsy stores aggregates, not spans. Per service and per call edge, per 10 s bucket:

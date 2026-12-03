@@ -1,5 +1,7 @@
 # Requirements: 15 — A quiet viewer
 
+> Superseded by spec 16 (the Kiroween viewer). Kept as a record of what was built and why.
+
 ## Introduction
 The themed viewer of spec 14 was reviewed on the live site at 1440 px. Findings:
 too much text at once (an explainer paragraph and a themed label on every panel, a

@@ -69,9 +69,11 @@ otel-demo-config/         collector config for the OpenTelemetry Demo
 
 ## Frontend (`web/`)
 - Vite + React 19 + TypeScript `strict`. Plain CSS (no Tailwind), hand-written
-  SVG graph (no React Flow): fewer moving parts for a solo build.
+  SVG graph and spectrogram (no React Flow, no chart library): fewer moving parts.
+- Fonts and images are bundled from `web/src/fonts` and `web/src/img` (the CSP allows
+  only the site's own files). Every image has its source and licence in `web/src/img/CREDITS.md`.
 - `web/src/types.ts` mirrors the Rust JSON by hand. If you change a Rust report
   struct, change it there too.
-- Pure helpers live in `web/src/graph.ts` and are unit-tested with Vitest.
+- Pure helpers live in `web/src/graph.ts`, `chart.ts`, `chain.ts`, `claims.ts` and `spectrum.ts`, unit-tested with Vitest.
 - The site is fully static; it must work with the network disconnected after load.
 - Check it for real: build, serve `vite preview`, drive it with headless Chrome.

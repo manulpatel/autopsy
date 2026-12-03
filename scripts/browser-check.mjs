@@ -281,21 +281,21 @@ const viewportShot = async (name) => {
   const r = await send('Page.captureScreenshot', { format: 'png' });
   writeFileSync(`${OUT}/${name}.png`, Buffer.from(r.result.data, 'base64'));
 };
-// 11. The landing specimen is the real recording, drawn from the file.
+// 11. The landing hero is the real recording, drawn from the file.
 await send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 await send('Page.navigate', { url: BASE_URL });
-await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (specimen)');
+await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (hero)');
 // The hero is now the spectrogram of the real recording (spec: Kiroween redesign).
-await waitFor(`document.querySelectorAll('.hero-scope .spec-row').length > 0`, 'specimen drawn');
-const specimen = JSON.parse(await evaluate(`JSON.stringify({
+await waitFor(`document.querySelectorAll('.hero-scope .spec-row').length > 0`, 'hero drawn');
+const hero = JSON.parse(await evaluate(`JSON.stringify({
   rows: document.querySelectorAll('.hero-scope .spec-row').length,
   root: [...document.querySelectorAll('.hero-scope .spec-row.root .spec-name')].map((t) => t.textContent),
-  caption: document.querySelector('.specimen-caption')?.innerText ?? '',
+  caption: document.querySelector('.hero-caption')?.innerText ?? '',
   label: document.querySelector('.hero-scope svg')?.getAttribute('aria-label'),
   red: document.querySelectorAll('.hero-scope rect.lv-4, .hero-scope rect.lv-5').length,
   covers: document.querySelectorAll('.case-cover svg').length,
 })`));
-console.log('specimen:', JSON.stringify(specimen));
+console.log('hero:', JSON.stringify(hero));
 await sleep(800);
 await viewportShot('landing-viewport');
 // 12. The error-rate chart in a case: payment's red bars and its text alternative.
@@ -318,7 +318,7 @@ console.log('chart:', JSON.stringify(chart));
 await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
 await send('Page.navigate', { url: BASE_URL });
 await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (reduced motion)');
-await waitFor(`document.querySelectorAll('.hero-scope .spec-row').length > 0`, 'specimen (reduced motion)');
+await waitFor(`document.querySelectorAll('.hero-scope .spec-row').length > 0`, 'hero (reduced motion)');
 const head1 = await evaluate(`document.querySelector('.hero-scope .spec-scan rect')?.getAttribute('x')`);
 await sleep(1200);
 const reduced = JSON.parse(await evaluate(`JSON.stringify({
@@ -346,7 +346,7 @@ console.log('fonts:', JSON.stringify(fonts), 'foreign requests:', foreign.length
 await send('Emulation.setDeviceMetricsOverride', { width: 360, height: 780, deviceScaleFactor: 1, mobile: true });
 await send('Page.navigate', { url: BASE_URL });
 await waitFor(`document.body.innerText.includes('engine ready')`, 'engine (360)');
-await waitFor(`document.querySelectorAll('.hero-scope .spec-row').length > 0`, 'specimen (360)');
+await waitFor(`document.querySelectorAll('.hero-scope .spec-row').length > 0`, 'hero (360)');
 const narrowLanding = await evaluate(`document.documentElement.scrollWidth`);
 await clickButton('Open the real incident');
 await waitFor(`document.querySelectorAll('.claim').length > 0`, 'case (360)');
@@ -379,10 +379,10 @@ expect(landing.hero.includes('Is it true') && landing.steps === 3 && landing.art
 expect(landing.tags[0] === 'Real recording' && landing.tags.includes('Synthetic'), 'landing: samples are tagged real or synthetic');
 expect(heroWrong[1] === '3 contradicted' && firstBadge === 'Contradicted', 'landing: one click shows 3 contradicted claims, the first one on top');
 expect(phoneLanding.w <= phoneLanding.vw && phoneCase.w <= phoneCase.vw, 'phone: no sideways scrolling on the landing page or a case file');
-expect(specimen.rows === 12, 'specimen: the hero spectrogram shows 12 of the 17 services, payment first');
-expect(specimen.root.includes('payment') && specimen.caption.includes('payment') && !!specimen.label, 'specimen: payment marked as root, a caption naming payment, a text alternative');
-expect(specimen.red > 0, 'specimen: the spectrogram shows red cells for the fault');
-expect(specimen.covers === 4, 'covers: every shipped case has its own computed cover');
+expect(hero.rows === 12, 'hero: the hero spectrogram shows 12 of the 17 services, payment first');
+expect(hero.root.includes('payment') && hero.caption.includes('payment') && !!hero.label, 'hero: payment marked as root, a caption naming payment, a text alternative');
+expect(hero.red > 0, 'hero: the spectrogram shows red cells for the fault');
+expect(hero.covers === 4, 'covers: every shipped case has its own computed cover');
 expect(chart.bad > 0 && chart.label.startsWith('payment') && chart.label.includes('peak'), 'chart: payment has red bars and a text alternative with its peak');
 expect(chart.file === 'real-payment-failure.autopsy' && chart.onset.startsWith('Onset 17:10:30'), 'case header: the file name and the onset');
 expect(/payment/.test(chart.rootCard) && /chg-2/.test(chart.recovery), 'real case: the flow names payment as first failure and chg-2 as the undo');
