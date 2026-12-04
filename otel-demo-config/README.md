@@ -18,8 +18,10 @@ and their spans were refused (seen on the first real run, 2026-11-29).
 
 Files here:
 - `otelcol-config-extras.yml`: the extra exporter, in its own pipeline. The demo's collector loads this layer last.
-- `compose.autopsy.yaml`: gives `product-catalog` enough memory, so the demo is healthy before any fault.
-- `flag-services.json`: which services each failure flag affects (used by `scripts/demo-flag.mjs --post` and, later, the flag watcher).
+- `compose.autopsy.yaml`: makes the demo healthy before any fault and busy enough to judge. It raises the memory of `product-catalog`, `checkout`, `shipping`, `currency`, `flagd` and the collector (each change explained in the file), sets `LOCUST_USERS=100` and turns browser traffic off.
+- `flag-services.json`: which services each failure flag affects (used by the recorder's flag watcher, `record --flag-services`, and by `scripts/demo-flag.mjs --post`).
+- `compose.deploy-test.yaml`: restarts `payment` with a new `service.version`, so the recorder should derive a `deploy` change (`dep-<n>`, `source: trace_version`) from the traces alone.
+- `compose.dropout-test.yaml`: points `product-catalog`'s telemetry at a dead address while it keeps serving, so the engine should report a telemetry dropout, not an outage (spec 13; run by `scripts/dropout-test.sh`).
 
 ## Run it (macOS, Docker Desktop)
 
@@ -38,14 +40,17 @@ with a line `/opentelemetry-demo/` in `.git/info/exclude` (local only) or in `.g
    ```
    OTEL_COLLECTOR_CONFIG_EXTRAS=../otel-demo-config/otelcol-config-extras.yml
    ```
-3. Start the recorder (terminal 1, in this repo):
+3. Start the recorder (terminal 1, in this repo). `--flags` makes it record every flag flip by
+   itself, including flips made in the browser:
    ```bash
    mkdir -p /tmp/autopsy
-   cargo run --release -p autopsy-recorder -- record --out /tmp/autopsy/demo.autopsy
+   cargo run --release -p autopsy-recorder -- record --out /tmp/autopsy/demo.autopsy \
+     --flags opentelemetry-demo/src/flagd/demo.flagd.json \
+     --flag-services otel-demo-config/flag-services.json
    ```
 4. Start the demo (terminal 2). The first start downloads several GB of images.
    This is the demo's documented full-mode command plus our compose layer
-   (`compose.autopsy.yaml`, which gives `product-catalog` enough memory):
+   (`compose.autopsy.yaml`, see "Files here"):
    ```bash
    cd opentelemetry-demo
    docker compose --env-file .env --env-file .env.override \
@@ -60,7 +65,7 @@ with a line `/opentelemetry-demo/` in `.git/info/exclude` (local only) or in `.g
    curl -s localhost:4318/status | grep -E '"accepted"|"spans_counted"'
    ```
    Jaeger should still show traces at <http://localhost:8080/jaeger/ui/>.
-6. Stop: Ctrl-C in terminal 1 writes `/tmp/autopsy/demo.autopsy`. Then `make stop` in the demo folder.
+6. Stop: Ctrl-C (or SIGTERM) in terminal 1 writes `/tmp/autopsy/demo.autopsy`. Then `make stop` in the demo folder.
 
 Start the recorder BEFORE the demo (step 3 before step 4), or keep both running.
 If the recorder is down while the collector runs, the collector queues spans and
@@ -79,11 +84,11 @@ make the start of the recording thin (spec 09).
 | Autopsy recorder counters | <http://localhost:4318/status> |
 
 Open the shop and click around: every click is a trace. The load generator keeps
-users busy even when you do nothing. The demo starts with 5 simulated users
-(`LOCUST_USERS` in the demo's `.env`); `payment` and `checkout` get only about 0.7
-requests a minute at that load, too few to judge. Raise the users in
-the load generator page, or set `LOCUST_USERS=50` in `opentelemetry-demo/.env.override`
-and recreate the `load-generator` container. To verify: how many users the Docker VM carries.
+users busy even when you do nothing. The demo's own default is 5 simulated users
+(`LOCUST_USERS` in its `.env`), which gives `checkout` and `payment` only a few requests a
+minute, too few to judge. `compose.autopsy.yaml` sets 100. Change the number in the load
+generator page, and read it back (see "Traps" below). Measured capacity: up to 1000 users
+with no recorder refusal (`docs/EVALUATION.md`).
 
 ## Trigger a failure, and record it
 
@@ -97,17 +102,20 @@ node scripts/demo-flag.mjs set paymentFailure 50% --post http://127.0.0.1:4318
 node scripts/demo-flag.mjs set paymentFailure off --post http://127.0.0.1:4318 --reverts chg-1
 node scripts/demo-flag.mjs reset                                  # everything off (not recorded)
 ```
-`--post` tells the recorder what changed and when (`POST /changes`), with the
-services from `flag-services.json`. `--reverts chg-1` says the new change undoes
-the earlier one, which gives the analysis its "undone, and the service recovered"
-evidence. Until the recorder reads the flag file itself (spec 08), flips made in
-the browser are NOT recorded: use the script, or send the `curl` from `docs/RECEIVER.md`.
+With `record --flags`, the recorder's flag watcher reads this file every second and
+records each flip by itself, with the services from `flag-services.json` and a link to
+the change it undoes. That covers flips made in the browser too.
+
+Without `--flags`, use the script's `--post`: it tells the recorder what changed and when
+(`POST /changes`), and `--reverts chg-1` says the new change undoes the earlier one, which
+gives the analysis its "undone, and the service recovered" evidence. Do not combine
+`--post` with `--flags`, or each flip is recorded twice.
 
 A recording session, in order:
 1. Start the recorder, then the demo. Wait about 5 minutes of live traffic with no fault (the baseline).
-2. Switch the fault on with `--post`. Note the printed Unix time.
+2. Switch the fault on (browser, or the script; add `--post` only without `--flags`).
 3. Wait 3 to 5 minutes.
-4. Switch it off with `--post --reverts <id of step 2>`. Wait 3 minutes to show recovery.
+4. Switch it off (without `--flags`: `--post --reverts <id of step 2>`). Wait 3 minutes to show recovery.
 5. Ctrl-C the recorder, then `autopsy-recorder analyze /tmp/autopsy/demo.autopsy`.
 
 Complex runs, each is one session (answers are written before each run):
@@ -117,11 +125,12 @@ Complex runs, each is one session (answers are written before each run):
 - **A cascade**: `paymentUnreachable` (checkout fails because it cannot reach payment).
 - **A flapping fault**: `paymentFailure` on, off, on, off.
 - **A decoy**: a harmless change on another service (for example `adManualGc`) a few seconds before a real fault.
-- **A silent fault**: `kafkaConsumerDead` (no errors, a consumer goes quiet). Expected to be missed until traffic-drop detection (spec 09, D3b) is built.
+- **A silent fault**: `kafkaConsumerDead` (no errors, a consumer goes quiet). The traffic-drop rule (spec 09) sees it: in the `full-8` rerun the engine noted that `fraud-detection` went quiet, but reported it as a consequence of `checkout` failing upstream, not as a fault site.
 
 ## Check the config without starting the demo
 
-The collector's own `validate` command merges the three layers and checks them.
+The collector's own `validate` command merges the four layers the demo loads in full mode
+(core, full, observability, ours) and checks them.
 Run from the repo root. The demo's image must already be pulled. The `-e`
 values only fill the demo's placeholders, and `/hostfs` only needs to exist.
 ```bash
@@ -134,13 +143,16 @@ docker run --rm --pull=never \
   -e OTEL_COLLECTOR_PORT_HTTP=4318 -e POSTGRES_MONITORING_PASSWORD=x \
   -v /tmp/autopsy-hostfs:/hostfs:ro \
   -v "$PWD/$D/otelcol-config.yml:/c1.yml:ro" \
-  -v "$PWD/$D/otelcol-config-observability.yml:/c2.yml:ro" \
-  -v "$PWD/otel-demo-config/otelcol-config-extras.yml:/c3.yml:ro" \
+  -v "$PWD/$D/otelcol-config-full.yml:/c2.yml:ro" \
+  -v "$PWD/$D/otelcol-config-observability.yml:/c3.yml:ro" \
+  -v "$PWD/otel-demo-config/otelcol-config-extras.yml:/c4.yml:ro" \
   ghcr.io/open-telemetry/opentelemetry-collector-releases/opentelemetry-collector-contrib:0.165.0 \
-  validate --config=/c1.yml --config=/c2.yml --config=/c3.yml --feature-gates=service.profilesSupport
+  validate --config=/c1.yml --config=/c2.yml --config=/c3.yml --config=/c4.yml --feature-gates=service.profilesSupport
 ```
-No output and exit code 0 means valid. On 2026-11-29 this passed (first version
-and the current one with the separate pipeline). Two broken copies of the first
+No output and exit code 0 means valid. On 2026-11-29 a three-layer version of this
+command (without the full layer) passed (first version and the current one with the
+separate pipeline); the four-layer command above is what the demo actually loads (to
+verify by running it). Two broken copies of the first
 version failed as they should: one without `span_metrics` ("connector
 span_metrics used as receiver ... but not used in any supported exporter
 pipeline") and one with a misspelled `queue_size`.
@@ -148,8 +160,9 @@ pipeline") and one with a misspelled `queue_size`.
 ## If nothing arrives
 
 - `docker logs otel-collector 2>&1 | grep -i autopsy` shows the exporter's errors.
-- "connection refused": the collector cannot reach a listener bound to
-  127.0.0.1 on the host. Restart the recorder with `--listen 0.0.0.0:4318`. It
+- "connection refused" on a system where `host.docker.internal` does not reach the
+  host's loopback (Docker Desktop on the Mac does, see below; Linux is untested):
+  restart the recorder with `--listen 0.0.0.0:4318`. It
   prints a warning because there is no authentication, so use it only on a
   network you trust.
 - The collector does not start: check that the exporter list in

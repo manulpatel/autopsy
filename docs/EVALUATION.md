@@ -11,7 +11,8 @@ feature flags. This page reports what it got right and what it got wrong, misses
   change explained there).
 - **Changes:** the recorder's flag watcher reads the demo's flag file and records each
   flip by itself. Nobody types the change in.
-- **Scenarios:** 28, in `scripts/scenarios.json`: single faults, faults in stages, a
+- **Scenarios:** 28, in `scripts/scenarios.json` (plus `smoke`, a throwaway warm-up that is
+  never scored): single faults, faults in stages, a
   flapping fault, faults that overlap, decoy changes, a wrong fix, a traffic surge, slow
   faults, a silent Kafka consumer, a privacy check, and two known blind spots.
 - **Answers written first:** each scenario's expected answer (incident or not, which
@@ -38,6 +39,11 @@ broke). Counts are over the valid recordings: 26 at 100 users, 26 at 400 users.
 | 100 users | after spec 12 | 17 of 29 | 16 |
 | 400 users (not used for tuning) | after spec 12 | 21 of 31 | 38 |
 
+Where the numbers come from: the recordings and the runner's `summary.md` and
+`*.result.json` files are kept outside the repository (they are large). The "before spec 10"
+rows here and the "current" row of the final batch below are reproduced from those files;
+the intermediate rows were scored when each spec landed, and that output was not kept.
+
 Spec 10 finds partial faults (5 points over 90 s instead of 15 points). Spec 12 stops
 blaming services that went quiet only because the work upstream of them stopped.
 
@@ -54,7 +60,8 @@ by the runner in each batch's `summary.md`.
   right undo links.
 - **Privacy:** with the demo writing raw card numbers into spans, no card number or
   email reached a bundle.
-- **No false incident** on the healthy control recording.
+- **The healthy control** (`no-fault`) has no clean result yet: it was INVALID (a traffic
+  gap) in every batch until `full-8`, where it reported four false latency sites (see below).
 
 ### What does not work (yet)
 - **Precision.** Still 38 false fault sites at 400 users. After spec 12 most are
@@ -69,9 +76,10 @@ by the runner in each batch's `summary.md`.
   before the fix; spec 12 handles the missing edges in the engine.
 - **Partial faults under 5 points.** The demo's `cartFailure` at 10% fails about 2 to
   6% of cart's requests; still missed. Spec 10 brought the bar from 15 points to 5.
-- **Slow tails.** Shipping answering some requests 5 s late (its 95th percentile went
-  from 1.3 ms to 4.7 s) is not found: the tail rule needs about 3 minutes of evidence
-  and is deliberately the slowest to react.
+- **Slow tails are slow to find.** Shipping answering some requests 5 s late (its 95th
+  percentile went from 1.3 ms to 4.7 s) was missed in the earlier batches: the tail rule
+  needs about 3 minutes of evidence and is deliberately the slowest to react. In the
+  `full-8` rerun it was found (shipping, latency, top suspect right; 5 of 6 checks).
 - **Blind spots of traces:** the image provider emits no spans and no recorded call
   reaches it, and with browser users switched off no span waits for an image: during
   the slow-image fault the proxy's 95th percentile even fell (13.3 ms to 11.3 ms). A
@@ -90,7 +98,9 @@ by the runner in each batch's `summary.md`.
   dropout" and no incident.
 
 - **The callers' view needs enough calls.** Telling a dropout from an outage (spec 13)
-  needs at least 20 caller-side calls in the normal period and a steady rate. `quote`,
+  needs at least 20 caller-side calls in the normal period; after the onset the callers'
+  call rate (calls per 10 s) must stay at least half its normal rate, with errors less than
+  15 points above normal. `quote`,
   the original case, has one caller (`shipping`) that calls it in bursts minutes apart,
   so it cannot be judged either way and keeps being reported from its own spans. In one
   recording its caller-side calls were also missing for the whole normal period; the
@@ -114,36 +124,40 @@ remaining false sites are mostly small latency shifts in services that share a b
 system (email, cart, product-catalog, ad), which none of the rules address.
 
 Six recordings are INVALID and not scored: no-fault, slow-shipping, flapping,
-kafka-dead, catalog-cascade, kafka-throttle. Causes: a gap in traffic (3), a flag
-change that ran minutes late (2: 379 s and 364 s), and 20 s without traffic once. The
-first scenario of every batch so far (no-fault) had a 60 to 90 s gap at its start; the
-cause is not found. Most of the others coincide with builds and browser checks
+kafka-dead, catalog-cascade, kafka-throttle. Causes: a gap in traffic (4: `no-fault`
+90 s, `flapping` 40 s and 70 s, `kafka-dead` and `kafka-throttle` 20 s each) and a flag
+change that ran minutes late (2: 379 s and 364 s). The first scenario of the full-4,
+full-5 and full-7 batches (no-fault) had a 60 to 90 s gap 100 to 190 s into the
+recording; the cause is not found. Most of the others coincide with builds and browser checks
 on the same laptop while the batch ran, and with one shop outage
 (17:27, recovered by the runner's wait). That is a likely cause, not a proven one. The
 runner did its job: it refused to score them.
 
 **A contamination effect, found because Kafka edges now exist.** After `kafka-throttle`
 (the consumer takes 3 s a message), the consumers catch up on a backlog: the edge
-checkout to the Kafka consumers carried 62,709 calls in that recording, then 253,436 in
-the next one (`email-leak`) and 611,701 in `image-slow`, against about 4,000 in a
+checkout to the Kafka consumers carried 62,709 calls in that recording, then 611,701 in
+the next one (`image-slow`) and 253,436 in the one after (`email-leak`), against about 4,000 in a
 normal recording. Scenarios that run after it are not clean. The runner should wait for
 the consumers to drain, or run `kafka-throttle` last.
 
 ### The rerun on a quiet machine (`full-8`)
 The six invalid scenarios were rerun alone (no builds, no browsers), behind a throwaway
 `smoke` scenario. All six came out valid; only `smoke` itself was invalid, with the same
-90 s gap at its start that `no-fault` had in every earlier batch. So the first scenario
-after a batch starts has a startup gap, and a throwaway first scenario absorbs it.
+90 s gap (buckets 11 to 19) that `no-fault` had in the earlier batches. So the first
+scenario of a batch tends to get a gap, and a throwaway first scenario absorbs it.
 Real fault sites: 3 of 4 found (the missed one is `kafka-throttle`'s slow consumer);
 21 false sites over the 6 recordings.
 
 **The control is not clean at 400 users.** `no-fault` (nothing changed) reports four
-latency fault sites: accounting, cart, email, product-catalog. In that recording the
-traffic itself rises by about half during the 7 minutes (4,900 to 7,500 spans per 10 s
-bucket), so the first 100 s are not representative of the rest and busier services get
-slower. That is a limit of "the first 100 s are normal": a system whose load is still
-changing looks like it has latency faults. At 100 users the first clean control passed
-4 of 4. To verify: whether the rise is the demo still warming up or the load generator.
+latency fault sites: accounting, cart, email, product-catalog (2 of 4 checks). In that
+recording the traffic itself moves: the first bucket has 4,948 spans, one early bucket
+3,016, and the peaks reach 7,720; the mean of the last 10 buckets is about 15% above the
+first 10 (6,665 against 5,771). So the first 100 s are not representative of the rest.
+That is a limit of "the first 100 s are normal": a system whose load is still changing
+can look like it has latency faults. No valid control passed at either load: at 100 users
+(`full-4`) it was INVALID, and in the earlier 400-user batch it was INVALID too (it would
+have passed 4 of 4 had it been scored). To verify: whether the change in traffic is the
+demo warming up or the load generator.
 
 ## Load and capacity
 On one laptop (Docker VM with 12 GB and 10 CPUs):
@@ -156,13 +170,17 @@ On one laptop (Docker VM with 12 GB and 10 CPUs):
 | 800 | 165 | 12 ms | 0 |
 | 1000 | 177 | 20 ms | 0 |
 
+Only the 800 and 1000 user rows have a saved log (`step3-ramp.log`); the others were
+measured earlier and their logs were not kept.
+
 The demo saturates between 800 and 1000 users (throughput stops rising and the load
 generator's 95th percentile reaches 1.1 s). The recorder was never the limit.
 
 A synthetic flood straight into the recorder (`scripts/span-flood.sh`, 60 s per level):
 up to about 20,700 counted server spans a second, 0 requests refused, memory at most
 50 MiB. The flood generator saturated before the recorder did, so this is a lower
-bound, not the recorder's limit.
+bound, not the recorder's limit. Measured once; a later rerun could not start the
+generator offline, so the figure has no saved log.
 
 ## Bugs this evaluation found
 In the test harness: a flag whose rule ignored the value being edited (so one fault

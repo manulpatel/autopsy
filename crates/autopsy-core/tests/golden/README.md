@@ -9,10 +9,15 @@ the engine at commit `ccecb67`, BEFORE spec 07 (several culprits) changed it:
   `tampered`, `wording-lie`).
 
 They were written by `autopsy-recorder analyze FILE [--postmortem FILE] --json`.
+The commit named above is from before a history rewrite and no longer exists.
+
+`complex-outage.md` is the Markdown export (spec 11) of the `complex-outage` sample with
+its honest postmortem. `tests/markdown.rs` and the recorder's `tests/cli_markdown.rs` both
+require the same bytes, so the engine function and the command line cannot drift apart.
 
 `tests/golden.rs` requires today's engine to reproduce them, ignoring the
-fields spec 07 adds (`sites`, and `touches`, `explains` and `evidence` on
-each ranked change). That is the proof that incidents with one culprit keep their exact
+fields specs 07 and 09 add (`sites`, `judgement`, and `touches`, `explains` and
+`evidence` on each ranked change). That is the proof that incidents with one culprit keep their exact
 old answers.
 
 **Do not regenerate these files to make a test pass.** Change them only when

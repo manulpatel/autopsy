@@ -9,7 +9,7 @@ inclusion: always
 crates/autopsy-core/      pure Rust: model, histogram, bundle codec, analyze()
 crates/autopsy-recorder/  bin: axum OTLP/HTTP receiver, aggregator, watcher, export, CLI
 crates/autopsy-wasm/      thin wasm-bindgen wrapper over autopsy-core
-web/                      Vite + React + TypeScript (strict) + Tailwind static SPA
+web/                      Vite + React + TypeScript (strict) static SPA, plain CSS
 otel-demo-config/         collector config for the OpenTelemetry Demo
 ```
 
@@ -36,10 +36,12 @@ otel-demo-config/         collector config for the OpenTelemetry Demo
 - OTLP types: `opentelemetry-proto` with `default-features = false,
   features = ["gen-tonic-messages", "trace"]` (prost messages only, no gRPC).
 - HTTP: `axum` 0.8 (features `http1`, `tokio` only), `tokio`. Gzip request bodies are decompressed by hand with `flate2` and `Read::take(limit + 1)` so the bound is explicit and testable (spec 05); `tower-http` is not used. Dev: `tower` (`util`) for `Router::oneshot`, `http-body-util`.
-- Graph: `petgraph`. Serialization: `serde`, `serde_json`. Compression: `flate2`
-  (pure-Rust backend, WASM-safe).
+- Graph: no library; the call graph is plain `BTreeMap`s in `analysis.rs`. Serialization:
+  `serde`, `serde_json`. Compression: `flate2` (pure-Rust backend, WASM-safe).
 - Testing: `proptest` for invariants, plain `#[test]` for examples.
-- WASM: `wasm-bindgen`, `serde-wasm-bindgen`, built with `wasm-pack --target web`.
+- WASM: `wasm-bindgen` only (JSON text crosses the boundary, so no `serde-wasm-bindgen`), built
+  by `scripts/build-wasm.sh`: `cargo build --target wasm32-unknown-unknown`, then the
+  `wasm-bindgen` CLI with `--target web` (no `wasm-pack`).
 - Recorder tests may use `expect` (clippy allows it inside `#[test]`; integration-test helper files carry `#![allow(clippy::expect_used)]`).
 - Check current versions on crates.io when adding a dependency.
 
@@ -74,6 +76,7 @@ otel-demo-config/         collector config for the OpenTelemetry Demo
   only the site's own files). Every image has its source and licence in `web/src/img/CREDITS.md`.
 - `web/src/types.ts` mirrors the Rust JSON by hand. If you change a Rust report
   struct, change it there too.
-- Pure helpers live in `web/src/graph.ts`, `chart.ts`, `chain.ts`, `claims.ts` and `spectrum.ts`, unit-tested with Vitest.
+- Pure helpers live in `web/src/graph.ts`, `chart.ts`, `chain.ts`, `claims.ts`, `spectrum.ts`,
+  `links.ts` and `markdown.ts`, unit-tested with Vitest (as is the `usePlayback` hook).
 - The site is fully static; it must work with the network disconnected after load.
 - Check it for real: build, serve `vite preview`, drive it with headless Chrome.

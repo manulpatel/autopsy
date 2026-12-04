@@ -41,7 +41,7 @@ exporters:
     # dropped for good. A short, capped delay and a larger queue make the
     # recording continuous again within seconds. Memory: a batch holds about one
     # second of spans (roughly 300 KB at 800 spans/s), so 120 batches is about
-    # 35 MB. The demo's collector has a 600 MB limit in compose.autopsy.yaml.
+    # 35 MB. The demo's collector has a 1200 MB limit in compose.autopsy.yaml.
     sending_queue:
       enabled: true
       queue_size: 120

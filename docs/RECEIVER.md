@@ -1,4 +1,4 @@
-# The recorder: receiver, aggregator, exporter (spec 05)
+# The recorder: receiver, aggregator, exporter (specs 05, 08, 09, 13)
 
 This page explains what was built, in what order to read it, why each piece sits in the file it sits in, and why each decision was made. Read it top to bottom once; later use the diagrams and tables as a map.
 
@@ -18,8 +18,10 @@ Contents: 1 What it does · 2 Fundamentals · 3 Flowcharts · 4 File map and why
 3. You (or a script) POST **changes** to `/changes` (a flag flip, a deploy).
    Deploys can also be found without anyone posting them: when a service's spans
    start carrying a new `service.version`, the export adds a `deploy` change
-   (section 3.6).
-4. On Ctrl-C it writes one `.autopsy` file. `autopsy-recorder analyze` and the
+   (section 3.6). With `--flags FILE` it also watches a flag file and records
+   each flip by itself (section 3.7).
+4. `POST /snapshot` writes a bundle without stopping (section 3.7).
+5. On Ctrl-C or SIGTERM it writes one `.autopsy` file. `autopsy-recorder analyze` and the
    browser viewer read that file with the same Rust engine as before.
 
 The hard part is not the happy path. It is staying alive and correct when the
@@ -45,8 +47,12 @@ generated Rust structs and `prost` decodes bytes into them, so we write no parse
 **Span kind decides who counts.** When A calls B, A records a CLIENT span and B
 records a SERVER span, and B's span has A's span as its parent. If we counted
 both, every call would count twice. We count the receiving side (SERVER, and
-CONSUMER for messages) and use the parent link to learn "A called B".
-Code: `Kind::counts` in [aggregate.rs](../crates/autopsy-recorder/src/aggregate.rs).
+CONSUMER for messages) and use the parent link to learn "A called B". For a
+CONSUMER, the span **link** to the producer wins over its local parent: message
+consumers start their own trace, so their parent is a local span of the same service.
+A CLIENT span that names its target (`server.address`) is not counted for its own
+service; since spec 13 it is kept as the **callers' view** of the target (section 3.8).
+Code: `Kind::counts` and `Aggregator::count` in [aggregate.rs](../crates/autopsy-recorder/src/aggregate.rs).
 
 **RED.** Rate, Errors, Duration: for each service and each 10-second bucket we
 keep `count`, `errors` and a latency histogram (`RedStats` from core). We keep
@@ -102,13 +108,14 @@ bundle. That is why exemplar trace ids are "the 3 smallest", not "the first 3".
 ```mermaid
 flowchart LR
     S["Sender<br/>(OTel Collector / SDK)"] -- "POST /v1/traces<br/>protobuf, maybe gzip" --> H
-    C["You or a script"] -- "POST /changes (JSON)" --> H
+    C["You or a script"] -- "POST /changes (JSON)<br/>POST /snapshot" --> H
+    FW["flag watcher<br/>(--flags FILE, every 1 s)"] -- "flip -> change<br/>try_send on the same bounded queue" --> A
     H["server.rs<br/>HTTP handlers<br/>(many at once)"]
     H -- "otlp.rs<br/>decode + convert" --> O["Observations"]
     O -- "try_send<br/>bounded channel (32)" --> A
     H -. "Full -> 503 + Retry-After" .-> S
     A["aggregate.rs<br/>Aggregator<br/>(ONE task owns it)"]
-    A -- "Finish message<br/>after Ctrl-C" --> B["Bundle::new<br/>(core validates)"]
+    A -- "Finish message<br/>after Ctrl-C / SIGTERM" --> B["Bundle::new<br/>(core validates)"]
     B -- "export.rs<br/>tmp file + rename" --> F[("incident.autopsy")]
     F --> AN["analyze / viewer<br/>(unchanged)"]
     H -. "GET /status<br/>watch snapshot" .-> A
@@ -120,7 +127,9 @@ flowchart LR
 flowchart TD
     R["request arrives"] --> M{"path and method ok?"}
     M -- "no" --> E404["404 / 405 (axum)"]
-    M -- yes --> CT{"Content-Type =<br/>application/x-protobuf?"}
+    M -- yes --> HO{"loopback listener and<br/>Host not a local name?"}
+    HO -- yes --> E403["403<br/>rejected_bad_request += 1"]
+    HO -- no --> CT{"Content-Type =<br/>application/x-protobuf?"}
     CT -- no --> E415["415"]
     CT -- yes --> CE{"Content-Encoding:<br/>none, identity or gzip?"}
     CE -- no --> E415
@@ -156,11 +165,11 @@ flowchart TD
     VR --> IX["remember span -> service<br/>(cap 200 000, oldest out first)"]
     IX --> WT["children waiting for THIS span?<br/>make their edges now"]
     WT --> KD{"SERVER or CONSUMER?"}
-    KD -- no --> LO["spans_lookup_only += 1"]
+    KD -- no --> LO["spans_lookup_only += 1<br/>CLIENT with server.address:<br/>record callers' view (spec 13)"]
     KD -- yes --> CNT["record in series[(bucket, service)]<br/>keep 3 smallest error trace ids"]
-    CNT --> PR{"has a parent?"}
-    PR -- no --> ADV
-    PR -- yes --> FD{"parent known?"}
+    CNT --> PR{"CONSUMER with a link?<br/>use the linked producer;<br/>else the parent, if any"}
+    PR -- "none" --> ADV
+    PR -- "found one" --> FD{"that span known?"}
     FD -- "yes, other service" --> ED["record edge parent -> this"]
     FD -- "yes, same service" --> ADV
     FD -- "no" --> OR["wait in orphan table<br/>(cap 50 000; oldest expires)"]
@@ -169,7 +178,7 @@ flowchart TD
     LO --> ADV["newest bucket moves forward?<br/>evict buckets older than 360"]
 ```
 
-### 3.4 Ctrl-C: drain, export, write
+### 3.4 Ctrl-C or SIGTERM: drain, export, write
 
 ```mermaid
 sequenceDiagram
@@ -179,36 +188,43 @@ sequenceDiagram
     participant Q as bounded channel (FIFO)
     participant A as Aggregator task
     participant X as export.rs
-    U->>M: Ctrl-C
+    U->>M: Ctrl-C (or SIGTERM)
+    M->>M: stop the flag watcher, if any
     M->>H: graceful shutdown (stop accepting, finish in-flight)
     H-->>M: server returned
     M->>Q: send(Finish) (waiting send is fine here)
     Note over Q: batches queued earlier are ahead of Finish
     Q->>A: ...batches, then Finish
-    A->>A: build_bundle (complete buckets only)
+    A->>A: build_bundle (complete buckets only,<br/>skip a sparse start before traffic is live)
     A-->>M: Bundle (validated by Bundle::new)
     M->>X: write_bundle(path)
     X->>X: write path.tmp, then rename over path
-    U->>M: Ctrl-C again at any time: exit(130), no file
+    U->>M: a second Ctrl-C or SIGTERM at any time: exit(130), no file
 ```
 
 ### 3.5 How the files depend on each other
 
 ```mermaid
 flowchart TD
-    main["main.rs<br/>CLI, Ctrl-C, anyhow"] --> server
+    main["main.rs<br/>CLI, signals, attach, anyhow"] --> server
     main --> export
     main --> config
+    main --> mcp["mcp.rs<br/>MCP server over stdio"]
+    server --> flags["flags.rs<br/>flag file -> change events (pure)"]
+    server --> export
     server["server.rs<br/>HTTP + channel + aggregator task"] --> otlp
     server --> aggregate
     server --> config
     otlp["otlp.rs<br/>bytes -> Observation (pure)"] --> aggregate
     aggregate["aggregate.rs<br/>statistics (pure, no clock)"] --> config
     aggregate --> export
-    export["export.rs<br/>the only file that writes files"]
+    export["export.rs<br/>writes bundles (export, snapshot)"]
     config["config.rs<br/>every cap in one place"]
     aggregate --> core
     export --> core
+    flags --> aggregate
+    flags --> core
+    mcp --> core
     core[("autopsy-core<br/>Bundle, RedStats, ChangeEvent<br/>(pure, also in the browser)")]
 ```
 
@@ -239,6 +255,31 @@ changes, the service was deployed.
 - Not detected: rollbacks (a version going back), and two versions that first
   appear in the same second are ordered by their text, not by meaning.
 
+### 3.7 Flag watcher and snapshots (spec 08)
+- **Flag watcher** (`record --flags FILE [--flag-services FILE]`). Every second the
+  server reads the flagd-format file (at most 1 MiB, 1000 flags, keys up to 100 bytes),
+  and `flags.rs` compares it with the last good copy. Each flag whose setting changed
+  becomes a `feature_flag` change with `source: flag_watcher`, the services from the
+  flag-services map, and `reverts` pointing at the earlier change it undoes. A file that
+  cannot be read or parsed is counted in `flag_read_errors` and tried again next tick (an editor may be halfway
+  through writing it). At startup an unreadable flag file or map stops the recorder.
+  `--flag-services` needs `--flags`.
+- **Snapshot** (`POST /snapshot`, `application/json`, body ignored). Writes the bundle
+  as it stands to `<out stem>.snapshot-<secs>-<n>.autopsy` and keeps recording. A request
+  never supplies a path. At most 50 per run; over that, while another snapshot is being
+  written, or when nothing has been recorded yet, the answer is 409. A full queue gives 503.
+
+### 3.8 The callers' view (spec 13)
+From traces alone, "a service went quiet" and "its telemetry went quiet" look the same.
+The callers can tell them apart: their own CLIENT spans keep arriving.
+- A CLIENT span whose `server.address` names a recorded service is stored in
+  `client_calls[(bucket, caller -> callee)]` as count and errors. It is never added to
+  the caller's or the callee's own statistics.
+- The key set shares the edge cap (256); further pairs are counted in `client_calls_cap`.
+- The engine calls a quiet service a **telemetry dropout** when its callers made at least
+  20 such calls in the normal period, their call rate after the onset (calls per 10 s) stays
+  at least half the normal rate, and their errors are less than 15 points above normal.
+
 ## 4. File map: where each piece lives and why
 
 | File | Holds | Why it is its own file | Depends on |
@@ -247,17 +288,23 @@ changes, the service was deployed.
 | [otlp.rs](../crates/autopsy-recorder/src/otlp.rs) | `decode_request`, `to_observations`, `ConvertCounts` | Pure function of bytes; testable with hand-built protobuf, no HTTP | `Observation` |
 | [aggregate.rs](../crates/autopsy-recorder/src/aggregate.rs) | `Observation`, `Aggregator`, `Stats`, `ChangeDraft`, `build_bundle` | The attribution input. Pure and synchronous so proptest can hammer it | core, config |
 | [server.rs](../crates/autopsy-recorder/src/server.rs) | routes, handlers, `Msg`, `AppState`, `run_aggregator`, `spawn_recorder` | The only async/HTTP glue; everything clever lives elsewhere | aggregate, otlp |
-| [export.rs](../crates/autopsy-recorder/src/export.rs) | `ExportError`, `write_bundle` | The only code that touches the file system | core |
-| [main.rs](../crates/autopsy-recorder/src/main.rs) | argument parsing, Ctrl-C, `anyhow` | Glue; `anyhow` is allowed only here (tech rule 2) | all |
+| [export.rs](../crates/autopsy-recorder/src/export.rs) | `ExportError`, `write_bundle` | Writes bundles (export and snapshots), via a temporary file and a rename | core |
+| [flags.rs](../crates/autopsy-recorder/src/flags.rs) | flag file parsing, `diff`, change drafts with revert links | Pure: two file contents in, change drafts out; the server does the reading | aggregate |
+| [mcp.rs](../crates/autopsy-recorder/src/mcp.rs) | the MCP server: read-only tools and the `write_postmortem` prompt over stdio | Its own protocol, no HTTP; tested with in-memory input and output | core |
+| [main.rs](../crates/autopsy-recorder/src/main.rs) | argument parsing, signals, `attach`, `anyhow` | Glue; `anyhow` is allowed only here (tech rule 2). Also reads the flag-services file and writes `attach`'s output | all |
 | [lib.rs](../crates/autopsy-recorder/src/lib.rs) | module list | Makes the crate testable from `tests/` and from examples | |
 | [tests/server.rs](../crates/autopsy-recorder/tests/server.rs) | HTTP behaviour via `Router::oneshot` | No socket needed: a `Router` is a function request -> response | |
 | [tests/replay_synth.rs](../crates/autopsy-recorder/tests/replay_synth.rs) | end-to-end over real TCP | Proves the whole pipe without Docker | |
 | [tests/common/](../crates/autopsy-recorder/tests/common/mod.rs) | OTLP builders, tiny HTTP client, span expander | Shared by tests and the example (`#[path]` include) | |
+| [tests/deploys.rs](../crates/autopsy-recorder/tests/deploys.rs) | deploys derived from `service.version`, end to end | The DEP rules through the real export | |
+| [tests/cli_markdown.rs](../crates/autopsy-recorder/tests/cli_markdown.rs) | `analyze --markdown` output against the golden file | The command line prints the same bytes as the engine | |
 | [examples/replay_synth.rs](../crates/autopsy-recorder/examples/replay_synth.rs) | send a synthetic incident to a RUNNING recorder | Manual end-to-end with the real binary and real clock | |
+| [examples/span_dump.rs](../crates/autopsy-recorder/examples/span_dump.rs) | print raw spans as they arrive | How the Kafka link-versus-parent question was answered on the real demo | |
 
 Why the split follows one rule: **pure code in the middle, effects at the
 edges.** `otlp`, `aggregate` and `config` have no sockets, files or clock, so
-they are tested directly and exhaustively. `server` and `export` are thin.
+they are tested directly and exhaustively (so is `flags`). `server`, `export` and
+`main` are thin; they are the only files that touch sockets or files.
 That is the same rule `autopsy-core` follows (tech rule 1), applied to the recorder.
 
 Changes made outside this crate (small, additive, all existing tests still pass):
@@ -270,7 +317,8 @@ Changes made outside this crate (small, additive, all existing tests still pass)
 |---|---|---|---|
 | Bounded channel, `try_send`, 503 + `Retry-After` | unbounded channel; `send().await` | Overload becomes a signal to the sender, memory stays bounded | Memory grows until the process is killed; or all handlers hang |
 | One aggregator task owns all state | `Arc<Mutex<..>>` shared by handlers | No locks, no contention, easy to test as a plain struct | Lock held across `.await`, or many threads fighting over one map |
-| Count SERVER and CONSUMER spans only | count every span | A call is two spans (client and server); this counts it once | Every call counted twice, error rates wrong |
+| Count SERVER and CONSUMER spans only; keep CLIENT spans that name a callee separately as the callers' view (spec 13) | count every span | A call is two spans (client and server); this counts it once, and the callers' view stays apart | Every call counted twice, error rates wrong |
+| A CONSUMER's producer link wins over its local parent | parent first | Kafka consumers have a local parent in their own trace; parent first gave no checkout -> consumer edge | Every message edge is missing |
 | Orphan table for children that arrive before their parent | drop such children; require ordered input | Result independent of arrival order (A1) | Edges depend on which process exported first |
 | Bucket by span END time | start time | A slow failing request belongs to when it failed | Errors appear before the incident starts |
 | Exemplars = the 3 smallest error trace ids | first 3 seen | Same answer in any order (A6) | Two exports of the same data differ |
@@ -302,6 +350,7 @@ listed at the end of [tasks.md](../.kiro/specs/05-otlp-receiver/tasks.md).
 | `/changes` body | 64 KiB | 413 | `rejected_too_large` |
 | Distinct services | 64 | new services' spans dropped | `spans_service_cap` |
 | Distinct edges | 256 | new edges not recorded | `edges_cap` |
+| Caller-side call pairs (spec 13) | 256 (the edge cap) | new pairs not recorded | `client_calls_cap` |
 | Retained buckets | 360 (1 hour) | oldest bucket removed with its series, edges, exemplars | none (by design) |
 | Span index | 200 000 | oldest entry removed first | none (the child waits as an orphan) |
 | Orphans | 50 000 | oldest expires | `orphans_expired` |
@@ -309,6 +358,8 @@ listed at the end of [tasks.md](../.kiro/specs/05-otlp-receiver/tasks.md).
 | Exemplar trace ids | 3 per service and bucket | keep the smallest | none |
 | Versions per service (`service.version`) | 16 (x 64 services = 1024 entries of at most 32 bytes) | further versions ignored, spans still counted | `versions_cap` |
 | Derived deploy changes | the room left under 1000 changes | the latest are left out of the export | `deploys_dropped` (current value, not a running total) |
+| Snapshot files | 50 per run | 409 | `rejected_bad_request` |
+| Flag file | 1 MiB, 1000 flags, keys up to 100 bytes | the file is refused this tick and read again next tick | `flag_read_errors` |
 
 Measured once (release build, the `complex` incident, 74 087 spans): resident
 memory 2.7 MB idle, 20.5 MB after. The design estimate was about 20 MB at demo
@@ -317,7 +368,11 @@ only guarantees the export fits in a bundle.
 
 ## 7. Tests and what each proves
 
-Property tests (proptest) in [aggregate.rs](../crates/autopsy-recorder/src/aggregate.rs):
+Properties and where they are tested. A1 to A7, P5 to P7 and the live start are proptests in
+[aggregate.rs](../crates/autopsy-recorder/src/aggregate.rs); P3 is a proptest in
+[flags.rs](../crates/autopsy-recorder/src/flags.rs). P1, P2 and P4 (from spec 08) are covered
+by example tests only: P1 in [tests/server.rs](../crates/autopsy-recorder/tests/server.rs),
+P2 (partly) and P4 in `flags.rs`.
 
 | # | Property | Catches |
 |---|---|---|
@@ -328,9 +383,14 @@ Property tests (proptest) in [aggregate.rs](../crates/autopsy-recorder/src/aggre
 | A5 | Exported count and errors per (service, bucket) equal the generator's tally | Lost or double-counted spans |
 | A6 | Exemplars are the 3 smallest error trace ids, any order | Order-dependent exemplars |
 | A7 | An edge exists exactly when a counted child's parent is in another service | Missing, extra or double edges |
+| P1 | Spans A, a snapshot, then spans B in later buckets: every snapshot entry equals the same entry in the final bundle (example test) | A snapshot that changes or loses data |
+| P2 | `diff(s, s)` is empty, and applying `diff(a, b)` to `a` gives `b` (only the first half has an example test) | Missed or invented flag edits |
+| P3 | For any sequence of flag files, every `reverts` points to an earlier change of the same flag that started from this change's target; nothing is undone twice; the changes pass `Bundle::new` (proptest) | Revert links the bundle rejects at export |
+| P4 | The same flag setting with its keys shuffled gives the same canonical text (example tests) | Fake "targeting changed" edits from key order |
 | P5 | Shuffling and re-batching spans that carry versions gives the same derived deploys (A1 also covers it: its spans now carry versions) | Arrival-order bugs |
 | P6 | Recorded plus derived changes never pass 1000; 128-byte names and any Unicode versions still export and decode | An export that fails after an hour of recording |
 | P7 | One version per service gives no deploy; the earliest version is never a change; every other version is one deploy at its earliest time | False deploys |
+| Live start | Any order and batching of the same spans gives the same recording start (the sparse stretch before traffic is live is left out in every case; spec 09) | A start that depends on arrival order |
 
 Mutation checks done by hand (copy the file, break one thing, run, restore):
 1. Disabled the edge recording for resolved orphans: 4 tests failed (A1, A7 and two examples).
@@ -345,7 +405,8 @@ drains the queue.
 End to end ([replay_synth.rs](../crates/autopsy-recorder/tests/replay_synth.rs)):
 a synthetic incident is expanded back into spans, sent over a real TCP socket
 by 8 concurrent senders (so arrival order is random and the queue really fills:
-about 100 to 250 requests get 503 and are retried), recorded, exported. For five
+in the runs observed, about 100 to 250 requests got 503 and were retried; the test prints
+the count but does not assert it), recorded, exported. For five
 scenarios the test checks that the recording has:
 - the same series counts and error counts per (service, bucket),
 - the same edge counts,
@@ -368,12 +429,15 @@ curl -X POST localhost:4318/changes -H 'content-type: application/json' \
   -d '{"services":["payment"],"kind":"feature_flag","description":"paymentFailure: off -> on"}'
 # look at counters
 curl localhost:4318/status
-# 3. Ctrl-C in terminal 1 writes incident.autopsy; then
+# a bundle without stopping
+curl -X POST localhost:4318/snapshot -H 'content-type: application/json' -d '{}'
+# 3. Ctrl-C (or SIGTERM) in terminal 1 writes incident.autopsy; then
 cargo run -p autopsy-recorder -- analyze incident.autopsy
 ```
 
 Options: `--listen ADDR` (default `127.0.0.1:4318`), `--out FILE`, `--queue N`
-(default 32), `--retain-buckets N` (default 360). Binding to a non-loopback
+(default 32), `--retain-buckets N` (default 360), `--flags FILE` (watch a flagd flag file),
+`--flag-services FILE` (which services each flag affects; needs `--flags`). Binding to a non-loopback
 address prints a warning: there is no authentication. On a loopback address the recorder also answers 403 to any request whose `Host` header is not `localhost`, `127.0.0.1`, `[::1]` or `host.docker.internal` (DNS rebinding; see `SECURITY.md`).
 
 Quality gates (all green when this page was written): `cargo fmt --check`,
@@ -384,16 +448,22 @@ Quality gates (all green when this page was written): `cargo fmt --check`,
 
 Honest limits (also in the README):
 1. Protobuf only. The Collector sends protobuf by default; JSON senders get 415.
-2. A service with only INTERNAL or CLIENT spans is invisible. To verify on real data.
+2. A service with only INTERNAL or CLIENT spans has no statistics of its own. Checked on
+   the demo: every backend service sends SERVER or CONSUMER spans; only the browser and the
+   load generator are client-only (`otel-demo-config/README.md`). Its callers' view (3.8)
+   still shows calls to it.
 3. `200` means queued. A crash loses the queue and memory: a flight recorder, not a database.
 4. The analysis treats the first 10 buckets (100 s) of the window as normal. Record healthy traffic for at least that long, and keep retention long enough.
 5. Edges rely on parent ids. Lost parents (sampling, broken propagation) give no edge.
 6. Retry duplicates are dropped only while the span is still in the 200 000-entry index.
 7. Spans older than the retention window or more than 60 s in the future are dropped.
 
-Open questions that only the real recording can answer (design.md):
-1. Does every OTel Demo service emit SERVER or CONSUMER spans (envoy, the Next.js frontend, Kafka consumers)?
-2. Is the 60 s future slack right for Docker clock drift?
-3. Is one hour of retention enough, and is the memory near the estimate?
-4. Can the demo's collector, inside a container, reach `127.0.0.1:4318` on the Mac (`host.docker.internal`)? Note: a container cannot reach a loopback-only listener on the host; you may need `--listen 0.0.0.0:4318` and the warning that comes with it.
+Questions from design.md, and what the real recordings answered (`otel-demo-config/README.md`):
+1. Does every OTel Demo service emit SERVER or CONSUMER spans? Yes, every backend service;
+   Kafka consumers need the producer link (3.3).
+2. Is the 60 s future slack right for Docker clock drift? No problem seen; not measured.
+3. Is one hour of retention enough, and is the memory near the estimate? Open.
+4. Can the demo's collector reach `127.0.0.1:4318` on the Mac through `host.docker.internal`?
+   Yes, Docker Desktop forwards it to a loopback-only listener. Linux is untested and may need
+   `--listen 0.0.0.0:4318` and the warning that comes with it.
 
