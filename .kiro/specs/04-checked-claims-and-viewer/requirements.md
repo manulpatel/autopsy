@@ -34,7 +34,7 @@ API key.
 5. A corrupt file SHALL show an error message and leave the page usable.
 
 ### R5 — Deployment
-1. A workflow SHALL build the engine and the site and publish to GitHub Pages.
+1. A workflow SHALL build the engine and the site and publish to GitHub Pages. (Later replaced by a direct upload to Cloudflare Pages: README, "Hosting the viewer".)
 
 ### Known limits
 - The engine verifies the structured assertion, not the prose. The UI shows both; a sentence that disagrees with its assertion is only visible to a human reader.

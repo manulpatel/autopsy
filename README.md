@@ -7,7 +7,7 @@ A flight recorder for microservice incidents: record an incident into one small
 file, let an AI (Kiro) investigate and write the postmortem, and have a Rust
 engine, running in your browser as WebAssembly, check every claim.
 
-> Kiroween 2026 · Frankenstein category
+> Kiroween 2026 · Frankenstein category · **Live: https://autopsy-postmortem.pages.dev**
 
 ![The landing page: an AI wrote your postmortem, is it true?](docs/img/landing.png)
 
@@ -79,7 +79,8 @@ cd web && npm install && npm start
 
 The viewer is a static site (`web/dist`, about 2 MB) with no server, so any static host works.
 
-- **Cloudflare Pages** (free): `npx wrangler login` once, then `cd web && npm run deploy:cloudflare`.
+- **Cloudflare Pages** (free, how the live site is published): `npx wrangler login` once, then
+  `cd web && npm run deploy:cloudflare` (build the wasm first: `./scripts/build-wasm.sh`).
   It serves at `https://autopsy-postmortem.pages.dev` (change `--project-name` in `web/package.json`
   for another name). `web/public/_headers` adds security and caching headers there.
 - The "Dissect the code" link appears only when `VITE_SOURCE_URL` is set at build time, for example
