@@ -77,20 +77,28 @@ cd web && npm install && npm start
 
 ## Hosting the viewer
 
-The viewer is a static site (`web/dist`, about 2 MB) with no server, so any static host works.
+The viewer is a static site (`web/dist`, about 2 MB) with no server. It is published to Cloudflare
+Pages (`https://autopsy-postmortem.pages.dev`) by one path only: `.github/workflows/deploy.yml`, on
+every push to `main`.
 
-- **Automatic:** every push to `main` runs `.github/workflows/deploy.yml`, which builds the engine and
-  the site, runs the tests and uploads `web/dist` to Cloudflare Pages. It needs two repository secrets,
-  `CLOUDFLARE_API_TOKEN` (permission "Cloudflare Pages: Edit" only) and `CLOUDFLARE_ACCOUNT_ID`;
-  without them it builds and tests and skips the upload.
-- **By hand** (free, same result): `npx wrangler login` once, then
-  `cd web && npm run deploy:cloudflare` (build the wasm first: `./scripts/build-wasm.sh`).
-  It serves at `https://autopsy-postmortem.pages.dev` (change `--project-name` in `web/package.json`
-  for another name). `web/public/_headers` adds security and caching headers there.
-- The project links (demo video, write-up, source) in the top bar and footer appear only when they are
-  set at build time: `VITE_VIDEO_URL`, `VITE_BLOG_URL`, `VITE_SOURCE_URL` (https only). Locally, copy
-  `web/.env.example` to `web/.env.local`; for the automatic deploy, set repository variables
-  `VIDEO_URL`, `BLOG_URL`, `SOURCE_URL`.
+- **build** job, no secrets: builds the engine and the site and runs the tests. A failing test stops
+  the deploy.
+- **deploy** job, in the `production` environment (only `main` may deploy to it): downloads the built
+  site and uploads it with Cloudflare's pinned action. It checks out no code and installs nothing else.
+- The Cloudflare project is a Direct Upload project, not linked to any Git account. GitHub Pages is
+  off. Dependabot keeps the pinned actions current.
+
+One-time setup, in the repository settings:
+
+1. Cloudflare: **My Profile → API Tokens → Create Token → Custom token** with only
+   *Account → Cloudflare Pages → Edit*, your account only, and an end date (TTL).
+2. `gh secret set CLOUDFLARE_API_TOKEN --env production` and
+   `gh secret set CLOUDFLARE_ACCOUNT_ID --env production` (each prompts for the value).
+3. Optional project links on the page, as repository variables (public): `gh variable set VIDEO_URL`,
+   `BLOG_URL`, `SOURCE_URL` (https only; an unset one is not shown). Locally, copy `web/.env.example`
+   to `web/.env.local`.
+
+`web/public/_headers` adds security and caching headers on Cloudflare.
 
 ## Layout
 | Path | What |
