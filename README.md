@@ -79,7 +79,11 @@ cd web && npm install && npm start
 
 The viewer is a static site (`web/dist`, about 2 MB) with no server, so any static host works.
 
-- **Cloudflare Pages** (free, how the live site is published): `npx wrangler login` once, then
+- **Automatic:** every push to `main` runs `.github/workflows/deploy.yml`, which builds the engine and
+  the site, runs the tests and uploads `web/dist` to Cloudflare Pages. It needs two repository secrets,
+  `CLOUDFLARE_API_TOKEN` (permission "Cloudflare Pages: Edit" only) and `CLOUDFLARE_ACCOUNT_ID`;
+  without them it builds and tests and skips the upload.
+- **By hand** (free, same result): `npx wrangler login` once, then
   `cd web && npm run deploy:cloudflare` (build the wasm first: `./scripts/build-wasm.sh`).
   It serves at `https://autopsy-postmortem.pages.dev` (change `--project-name` in `web/package.json`
   for another name). `web/public/_headers` adds security and caching headers there.
