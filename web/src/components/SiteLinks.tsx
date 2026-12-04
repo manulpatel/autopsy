@@ -16,7 +16,7 @@ export function SiteLinks({ links, variant }: { links: SiteLink[]; variant: 'bar
         const Icon = ICON[l.kind];
         return (
           <li key={l.kind}>
-            <a className={`site-link ${l.kind}`} href={l.href} target="_blank" rel="noopener noreferrer">
+            <a className={`site-link ${l.kind}`} href={l.href} target="_blank" rel="noopener noreferrer" aria-label={`${l.label} (${l.where}, opens in a new tab)`}>
               <Icon size={variant === 'foot' ? 22 : 18} />
               <span className="site-link-label">{l.label}</span>
               {variant === 'foot' && <span className="site-link-where mono">{l.where}</span>}

@@ -7,6 +7,8 @@ name: deploy
 #   CLOUDFLARE_API_TOKEN   a token with only "Account / Cloudflare Pages / Edit"
 #   CLOUDFLARE_ACCOUNT_ID  the account id (Workers & Pages overview, right-hand side)
 # Without them the job still builds and tests, and skips the upload with a notice.
+# The page's outside links come from repository *variables* (public, not secrets), same place,
+# "Variables" tab: VIDEO_URL, BLOG_URL, SOURCE_URL. An unset one is not shown.
 on:
   push:
     branches: [main]
@@ -42,6 +44,10 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Install, test, build the site
         working-directory: web
+        env:
+          VITE_VIDEO_URL: ${{ vars.VIDEO_URL }}
+          VITE_BLOG_URL: ${{ vars.BLOG_URL }}
+          VITE_SOURCE_URL: ${{ vars.SOURCE_URL }}
         run: |
           npm ci
           npm test

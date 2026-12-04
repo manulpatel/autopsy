@@ -87,8 +87,10 @@ The viewer is a static site (`web/dist`, about 2 MB) with no server, so any stat
   `cd web && npm run deploy:cloudflare` (build the wasm first: `./scripts/build-wasm.sh`).
   It serves at `https://autopsy-postmortem.pages.dev` (change `--project-name` in `web/package.json`
   for another name). `web/public/_headers` adds security and caching headers there.
-- The "Dissect the code" link appears only when `VITE_SOURCE_URL` is set at build time, for example
-  `VITE_SOURCE_URL=https://example.org/autopsy npm run build`.
+- The project links (demo video, write-up, source) in the top bar and footer appear only when they are
+  set at build time: `VITE_VIDEO_URL`, `VITE_BLOG_URL`, `VITE_SOURCE_URL` (https only). Locally, copy
+  `web/.env.example` to `web/.env.local`; for the automatic deploy, set repository variables
+  `VIDEO_URL`, `BLOG_URL`, `SOURCE_URL`.
 
 ## Layout
 | Path | What |
