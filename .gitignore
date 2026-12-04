@@ -17,3 +17,4 @@ crates/autopsy-wasm/pkg/
 .env
 .env.*
 
+!web/.env.example

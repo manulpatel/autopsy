@@ -83,3 +83,25 @@ export function VerdictMark({ kind, size = 14 }: { kind: 'ok' | 'bad' | 'maybe';
     </svg>
   );
 }
+
+/** A film frame with sprocket holes and a play mark, for the demo video. Same stroke as the mark. */
+export function FilmFrame({ size = 18 }: { size?: number }) {
+  return (
+    <svg className="icon-line icon-film" viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" focusable="false">
+      <rect x="3" y="4.5" width="18" height="15" rx="2" />
+      <path d="M7 4.5v15M17 4.5v15M3 9h4M3 15h4M17 9h4M17 15h4" />
+      <path className="icon-fill" d="M10.5 9.6v4.8l3.8-2.4z" />
+    </svg>
+  );
+}
+
+/** A case file with written lines, for the write-up. */
+export function CaseFile({ size = 18 }: { size?: number }) {
+  return (
+    <svg className="icon-line icon-file" viewBox="0 0 24 24" width={size} height={size} aria-hidden="true" focusable="false">
+      <path d="M6 3.5h8.5L19 8v12.5H6z" />
+      <path d="M14.5 3.5V8H19" />
+      <path className="icon-lines" d="M9 12h7M9 15h7M9 18h4" />
+    </svg>
+  );
+}

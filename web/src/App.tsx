@@ -6,7 +6,9 @@ import { ExportMarkdown } from './components/ExportMarkdown';
 import { Landing } from './components/Landing';
 import { ServiceGraph } from './components/ServiceGraph';
 import { Spectrum } from './components/Spectrum';
-import { Logo, Scalpel, TraceLoader, useSeen } from './components/art';
+import { Logo, TraceLoader, useSeen } from './components/art';
+import { SiteLinks } from './components/SiteLinks';
+import { SITE_LINKS } from './links';
 import { CaseNav, ClaimScore } from './components/CaseNav';
 import { Suspects } from './components/Suspects';
 import { Timeline } from './components/Timeline';
@@ -17,9 +19,7 @@ import type { BundleJson, ClaimResult, Report, SampleIndexEntry, HeroData } from
 const SAMPLES = `${import.meta.env.BASE_URL}samples/`;
 /** The real recording the landing page replays. */
 const HERO_BUNDLE = 'real-payment-failure.autopsy';
-/** Where "Dissect the code" points. Set at build time (`VITE_SOURCE_URL=... npm run build`);
- *  without it the link is not shown, so a deploy never names an account by accident. */
-const SOURCE_URL: string | undefined = import.meta.env.VITE_SOURCE_URL || undefined;
+
 
 function message(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -272,11 +272,7 @@ export function App() {
           <span className={`engine${engineReady ? ' ready' : ''}`} role="status" title={engineText}>
             {engineReady ? 'engine ready' : <><TraceLoader label="Starting the engine" width={56} /> Starting the engine…</>}
           </span>
-          {SOURCE_URL && (
-            <a className="dissect" href={SOURCE_URL} target="_blank" rel="noopener noreferrer">
-              <Scalpel /> <span className="dissect-text">Dissect the code</span>
-            </a>
-          )}
+          <SiteLinks links={SITE_LINKS} variant="bar" />
         </div>
       </header>
 
@@ -404,7 +400,8 @@ function SignOff() {
         <Logo size={64} className="big" />
         <span className="signoff-name">Autopsy</span>
       </div>
-      <p>
+      <SiteLinks links={SITE_LINKS} variant="foot" />
+      <p className="signoff-print">
         Runs in your browser. Nothing is uploaded. MIT licensed.
         <br />
         Photos: "Street Light in Fog" by josbert.lonnee (public domain) and "a foggy night in the woods" by maphler (CC0), both on Flickr, found via Openverse.
